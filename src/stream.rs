@@ -172,7 +172,8 @@ impl StreamPlan {
         };
         instructions.truncate(RESIDENT_HEAD);
         instructions.shrink_to_fit();
-        *cfg_edges = Vec::new();
+        cfg_edges.clear();
+        cfg_edges.shrink_to_fit();
         Ok(placement)
     }
 
@@ -287,20 +288,24 @@ fn stream_bytes(instructions: &[InstructionRecord], cfg_edges: &[ControlFlowEdge
 }
 
 /// Hybrid keeps streams in memory up to a quarter of the RAM free when extraction starts.
+#[cfg(windows)]
 fn hybrid_budget() -> u64 {
     const FALLBACK: u64 = 4 << 30;
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: MEMORYSTATUSEX is plain data; all-zero is a valid value.
-        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        status.dwLength = u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).unwrap_or(u32::MAX);
-        // SAFETY: `status` is a properly sized MEMORYSTATUSEX with dwLength set.
-        if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
-            return status.ullAvailPhys / 4;
-        }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain data; all-zero is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).unwrap_or(u32::MAX);
+    // SAFETY: `status` is a properly sized MEMORYSTATUSEX with dwLength set.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
+        return status.ullAvailPhys / 4;
     }
     FALLBACK
+}
+
+/// Hybrid keeps streams in memory up to a fixed 4 GiB budget on non-Windows platforms.
+#[cfg(not(windows))]
+const fn hybrid_budget() -> u64 {
+    4 << 30
 }
 
 #[cfg(test)]

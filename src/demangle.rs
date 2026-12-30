@@ -62,7 +62,7 @@ fn undecorate(mangled: &str) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn undecorate(_: &str) -> Option<String> {
+const fn undecorate(_: &str) -> Option<String> {
     None
 }
 
