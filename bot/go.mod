@@ -1,6 +1,6 @@
 module github.com/razecrs/windissect/bot
 
-go 1.27.4
+go 1.27.5
 
 require github.com/razecrs/starlings v0.2.2-0.20261119212505-4ecc4c70096a
 
