@@ -4,18 +4,28 @@ import {Box, Newline, Text, render, useApp, useInput, useStdout} from 'ink';
 import SelectInput from 'ink-select-input';
 import TextInput from 'ink-text-input';
 import {existsSync, readFileSync} from 'node:fs';
-import {basename, dirname, extname, join, resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {execFile} from 'node:child_process';
+import {basename, extname, join, resolve} from 'node:path';
 import {
   buildInvocation,
   displayCommand,
+  getSettingsKeyOptions,
   missingRequiredFields,
+  setSettingsKeys,
   workflows,
   type FormValues,
   type WorkflowDefinition,
-  type WorkflowId,
 } from './commands.js';
-import {discoverPeFiles, findExecutable, runCommand, type RunningCommand} from './runtime.js';
+import {
+  discoverPeFiles,
+  findExecutable,
+  parseStringTable,
+  resolveBinaryOverride,
+  resolveRepoRoot,
+  runCommand,
+  type RunningCommand,
+  type StringMatch,
+} from './runtime.js';
 import {helperReason} from './triage.js';
 
 type Screen = 'picker' | 'menu' | 'form' | 'preview' | 'running' | 'result' | 'browser' | 'function' | 'viewer' | 'strings';
@@ -40,14 +50,11 @@ interface IrSymbol {
   imports?: string[];
 }
 interface IrDatabase {binary?: {file?: string; entry_point_rva?: number}; symbols: IrSymbol[]; functions?: IrFunction[]; capabilities?: Array<{id: string; status: string}>}
-interface StringMatch {offset: number; rva?: number; encoding: string; byteLength: number; text: string}
 interface StringReference {func: IrFunction; instruction: IrInstruction}
 
-const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = resolve(packageRoot, '..');
+const repoRoot = resolveRepoRoot(import.meta.url);
 const workspaceRoot = process.cwd();
-const overrideIndex = process.argv.indexOf('--bin');
-const binaryOverride = overrideIndex >= 0 ? process.argv[overrideIndex + 1] : process.env.WINDISSECT_BIN;
+const binaryOverride = resolveBinaryOverride(process.argv, process.env);
 
 const statusColor = (status: RunStatus): string => {
   switch (status) {
@@ -58,22 +65,6 @@ const statusColor = (status: RunStatus): string => {
     default: return 'gray';
   }
 };
-
-function parseStringTable(output: string): StringMatch[] {
-  const pattern = /^0x([0-9A-F]+)\s+(0x[0-9A-F]+|—)\s+(ascii|utf16le)\s+(.*)$/iu;
-  return output.replaceAll('\r\n', '\n').split('\n').flatMap(line => {
-    const match = pattern.exec(line.trim());
-    if (!match) return [];
-    const text = match[4].replaceAll('\\r', '\r').replaceAll('\\n', '\n').replaceAll('\\t', '\t').replaceAll('\\\\', '\\');
-    return [{
-      offset: Number.parseInt(match[1], 16),
-      rva: match[2] === '—' ? undefined : Number.parseInt(match[2].slice(2), 16),
-      encoding: match[3],
-      byteLength: text.length * (match[3] === 'utf16le' ? 2 : 1),
-      text,
-    }];
-  });
-}
 
 function Header({binary, status}: {binary: string; status: RunStatus}) {
   return (
@@ -132,8 +123,18 @@ function TargetPicker({files, onSelect}: {files: string[]; onSelect: (path?: str
   );
 }
 
-function Menu({target, onSelect}: {target?: string; onSelect: (workflow: WorkflowDefinition) => void}) {
-  const items = workflows.map(workflow => ({
+function Menu({
+  items: list,
+  limit,
+  target,
+  onSelect,
+}: {
+  items: WorkflowDefinition[];
+  limit: number;
+  target?: string;
+  onSelect: (workflow: WorkflowDefinition) => void;
+}) {
+  const items = list.map(workflow => ({
     label: `${workflow.label.padEnd(21)} ${workflow.description}`,
     value: workflow.id,
   }));
@@ -144,7 +145,8 @@ function Menu({target, onSelect}: {target?: string; onSelect: (workflow: Workflo
       <Box marginTop={1} marginLeft={1}>
         <SelectInput
           items={items}
-          onSelect={item => onSelect(workflows.find(workflow => workflow.id === item.value)!)}
+          limit={limit}
+          onSelect={item => onSelect(list.find(workflow => workflow.id === item.value)!)}
         />
       </Box>
       <Box marginTop={1} borderStyle="single" borderColor="gray" paddingX={1}>
@@ -164,7 +166,7 @@ function Form({
   workflow: WorkflowDefinition;
   values: FormValues;
   setValues: React.Dispatch<React.SetStateAction<FormValues>>;
-  onComplete: () => void;
+  onComplete: (finalValues: FormValues) => void;
   onBack: () => void;
 }) {
   const [index, setIndex] = useState(0);
@@ -182,7 +184,10 @@ function Form({
   });
 
   const submit = (selectedValue?: string): void => {
-    const value = selectedValue?.trim() ?? values[field.key]?.trim() ?? '';
+    const nextValues = selectedValue !== undefined
+      ? {...values, [field.key]: selectedValue}
+      : values;
+    const value = nextValues[field.key]?.trim() ?? '';
     if (!field.optional && !value) {
       setError(`${field.label} is required`);
       return;
@@ -191,9 +196,9 @@ function Form({
     if (index + 1 < workflow.fields.length) {
       setIndex(current => current + 1);
     } else {
-      const missing = missingRequiredFields(workflow, values);
+      const missing = missingRequiredFields(workflow, nextValues);
       if (missing.length) setError(`${missing[0].label} is required`);
-      else onComplete();
+      else onComplete(nextValues);
     }
   };
 
@@ -209,6 +214,7 @@ function Form({
         {field.options ? (
           <Box marginLeft={1}>
             <SelectInput
+              key={field.key}
               items={field.options}
               initialIndex={Math.max(0, field.options.findIndex(option => option.value === values[field.key]))}
               onSelect={item => {
@@ -221,6 +227,7 @@ function Form({
           <Box>
             <Text color={workflow.accent}>› </Text>
             <TextInput
+              key={field.key}
               value={values[field.key] ?? ''}
               placeholder={field.hint}
               onChange={value => setValues(current => ({...current, [field.key]: value}))}
@@ -241,6 +248,14 @@ function Form({
   );
 }
 
+function filterBrowserSymbols(database: IrDatabase, candidateOnly: boolean, hideHelpers: boolean): IrSymbol[] {
+  return database.symbols
+    .filter(symbol => symbol.is_code)
+    .filter(symbol => !candidateOnly || symbol.confidence !== 'certain')
+    .filter(symbol => !hideHelpers || !helperReason(symbol))
+    .sort((left, right) => left.rva - right.rva);
+}
+
 function FunctionBrowser({
   database,
   candidateOnly,
@@ -256,15 +271,22 @@ function FunctionBrowser({
   onHighlight: (symbol: IrSymbol) => void;
   onSelect: (symbol: IrSymbol) => void;
 }) {
-  const symbols = database.symbols
-    .filter(symbol => symbol.is_code)
-    .filter(symbol => !candidateOnly || symbol.confidence !== 'certain')
-    .filter(symbol => !hideHelpers || !helperReason(symbol))
-    .sort((left, right) => left.rva - right.rva);
-  const items = symbols.map(symbol => ({
-    value: symbol.id,
+  const symbols = useMemo(
+    () => filterBrowserSymbols(database, candidateOnly, hideHelpers),
+    [database, candidateOnly, hideHelpers],
+  );
+  const symbolByKey = useMemo(
+    () => new Map(symbols.map((symbol, index) => [`${symbol.id}@${symbol.rva}@${index}`, symbol])),
+    [symbols],
+  );
+  const items = symbols.map((symbol, index) => ({
+    key: `${symbol.id}@${symbol.rva}@${index}`,
+    value: `${symbol.id}@${symbol.rva}@${index}`,
     label: `${helperReason(symbol) ? 'H' : symbol.confidence === 'certain' ? 'V' : 'C'}  0x${symbol.rva.toString(16).toUpperCase().padStart(8, '0')}  ${(symbol.demangled ?? symbol.id).slice(0, 72)}`,
   }));
+  const initialIndex = selected
+    ? Math.max(0, symbols.findIndex(symbol => symbol === selected || (symbol.id === selected.id && symbol.rva === selected.rva)))
+    : 0;
   return (
     <Box flexDirection="column" marginTop={1}>
       <Box justifyContent="space-between">
@@ -277,11 +299,17 @@ function FunctionBrowser({
           ? <SelectInput
               items={items}
               limit={18}
-              initialIndex={Math.max(0, items.findIndex(item => item.value === selected?.id))}
-              onHighlight={item => onHighlight(symbols.find(symbol => symbol.id === item.value)!)}
-              onSelect={item => onSelect(symbols.find(symbol => symbol.id === item.value)!)}
+              initialIndex={initialIndex}
+              onHighlight={item => {
+                const found = symbolByKey.get(item.value);
+                if (found) onHighlight(found);
+              }}
+              onSelect={item => {
+                const found = symbolByKey.get(item.value);
+                if (found) onSelect(found);
+              }}
             />
-          : <Text dimColor>No functions in this view. Press c to show all.</Text>}
+          : <Text dimColor>No functions in this view. Press c for all or h to show helpers.</Text>}
       </Box>
     </Box>
   );
@@ -301,18 +329,18 @@ function FunctionPreview({symbol, analysis}: {symbol?: IrSymbol; analysis?: IrFu
       {helperReason(symbol) && <Text color="yellow">Helper: {helperReason(symbol)}</Text>}
       <Box marginTop={1} flexDirection="column">
         <Text bold color="cyan">CALLS</Text>
-        {(symbol.calls ?? []).slice(0, 5).map(value => <Text key={value} wrap="truncate-end">→ {value}</Text>)}
+        {(symbol.calls ?? []).slice(0, 5).map((value, index) => <Text key={`${value}-${index}`} wrap="truncate-end">→ {value}</Text>)}
         {!(symbol.calls?.length) && <Text dimColor>—</Text>}
       </Box>
       <Box marginTop={1} flexDirection="column">
         <Text bold color="cyan">IMPORTS</Text>
-        {(symbol.imports ?? []).slice(0, 4).map(value => <Text key={value} wrap="truncate-end">↗ {value}</Text>)}
+        {(symbol.imports ?? []).slice(0, 4).map((value, index) => <Text key={`${value}-${index}`} wrap="truncate-end">↗ {value}</Text>)}
         {!(symbol.imports?.length) && <Text dimColor>—</Text>}
       </Box>
       <Box marginTop={1} flexDirection="column">
         <Text bold color="blue">ASSEMBLY PREVIEW</Text>
-        {instructions.slice(0, 9).map(instruction => (
-          <Text key={`${instruction.rva}-${instruction.text}`} wrap="truncate-end">
+        {instructions.slice(0, 9).map((instruction, index) => (
+          <Text key={`${instruction.rva}-${index}-${instruction.text}`} wrap="truncate-end">
             <Text dimColor>{instruction.rva.toString(16).toUpperCase().padStart(8, '0')}  </Text>{instruction.text}
           </Text>
         ))}
@@ -361,7 +389,9 @@ function StringExplorer({matches, database, selected, referenceIndex, onHighligh
         <Box justifyContent="space-between"><Text bold color="green">STRINGS</Text><Text>{matches.length} matches</Text></Box>
         <Text dimColor>Select a string to resolve machine-code references.</Text>
         <Box marginTop={1} borderStyle="round" borderColor="green" paddingX={1}>
-          <SelectInput items={items} limit={18} onHighlight={item => onHighlight(matches[item.value])} onSelect={item => onOpen(matches[item.value])} />
+          {items.length
+            ? <SelectInput items={items} limit={18} onHighlight={item => onHighlight(matches[item.value])} onSelect={item => onOpen(matches[item.value])} />
+            : <Text dimColor>No matching strings found.</Text>}
         </Box>
       </Box>
       <Box width="57%" flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
@@ -386,8 +416,8 @@ function StringExplorer({matches, database, selected, referenceIndex, onHighligh
           )}
           <Box marginTop={1} flexDirection="column">
             <Text bold color="blue">CODE AROUND REFERENCE</Text>
-            {around.map(instruction => (
-              <Text key={instruction.rva} color={instruction.rva === reference.instruction.rva ? 'green' : undefined} wrap="truncate-end">
+            {around.map((instruction, index) => (
+              <Text key={`${instruction.rva}-${index}`} color={instruction.rva === reference.instruction.rva ? 'green' : undefined} wrap="truncate-end">
                 {instruction.rva === reference.instruction.rva ? '▶ ' : '  '}
                 <Text dimColor>{instruction.rva.toString(16).toUpperCase().padStart(8, '0')}  </Text>{instruction.text}
                 {instruction.branch_target_rva !== undefined ? <Text color="yellow">  → 0x{instruction.branch_target_rva.toString(16).toUpperCase()}</Text> : null}
@@ -418,19 +448,19 @@ function FunctionDetail({symbol, analysis}: {symbol: IrSymbol; analysis?: IrFunc
       <Box marginTop={1}>
         <Box width="50%" flexDirection="column">
           <Text bold>Calls</Text>
-          {(symbol.calls ?? []).slice(0, 8).map(value => <Text key={value} dimColor>→ {value}</Text>)}
+          {(symbol.calls ?? []).slice(0, 8).map((value, index) => <Text key={`${value}-${index}`} dimColor>→ {value}</Text>)}
           {!(symbol.calls?.length) && <Text dimColor>—</Text>}
         </Box>
         <Box width="50%" flexDirection="column">
           <Text bold>Imports</Text>
-          {(symbol.imports ?? []).slice(0, 8).map(value => <Text key={value} dimColor>↗ {value}</Text>)}
+          {(symbol.imports ?? []).slice(0, 8).map((value, index) => <Text key={`${value}-${index}`} dimColor>↗ {value}</Text>)}
           {!(symbol.imports?.length) && <Text dimColor>—</Text>}
         </Box>
       </Box>
       <Box marginTop={1} borderStyle="round" borderColor="blue" paddingX={1} flexDirection="column">
         <Text bold>Assembly</Text>
-        {instructions.slice(0, 18).map(instruction => (
-          <Box key={`${instruction.rva}-${instruction.text}`} flexDirection="column">
+        {instructions.slice(0, 18).map((instruction, index) => (
+          <Box key={`${instruction.rva}-${index}-${instruction.text}`} flexDirection="column">
             <Text>
               <Text dimColor>{instruction.rva.toString(16).toUpperCase().padStart(8, '0')}  </Text>{instruction.text}
             </Text>
@@ -452,7 +482,8 @@ function App() {
   const discoveredFiles = useMemo(() => discoverPeFiles(process.cwd()), []);
   const [screen, setScreen] = useState<Screen>('picker');
   const [target, setTarget] = useState<string | undefined>();
-  const [workflow, setWorkflow] = useState<WorkflowDefinition>(workflows[0]);
+  const [workflowId, setWorkflowId] = useState<WorkflowDefinition['id']>(workflows[0].id);
+  const [settingsOptions, setSettingsOptions] = useState<Array<{label: string; value: string}>>(() => getSettingsKeyOptions());
   const [values, setValues] = useState<FormValues>({});
   const [lines, setLines] = useState<string[]>([]);
   const [status, setStatus] = useState<RunStatus>('idle');
@@ -473,6 +504,43 @@ function App() {
   const running = useRef<RunningCommand | null>(null);
   const commandStdout = useRef('');
   const executable = useMemo(() => findExecutable(repoRoot, binaryOverride), []);
+  // Load the CLI's own settings schema asynchronously so it never blocks first paint or leaks stderr into Ink.
+  useEffect(() => {
+    let active = true;
+    const child = execFile(
+      executable,
+      ['settings', 'schema'],
+      {encoding: 'utf8', timeout: 10_000, windowsHide: true},
+      (error, stdoutText) => {
+        if (!active || error) return;
+        try {
+          const parsed = JSON.parse(stdoutText) as unknown;
+          if (!Array.isArray(parsed)) return;
+          const updated = setSettingsKeys(parsed as Array<{name: string; description?: string}>);
+          if (updated.length > 0) setSettingsOptions(updated);
+        } catch {
+          // An older CLI without `settings schema`: keep the built-in list.
+        }
+      },
+    );
+    return () => {
+      active = false;
+      if (!child.killed && child.exitCode === null) child.kill('SIGTERM');
+    };
+  }, [executable]);
+  const effectiveWorkflows = useMemo(
+    () => workflows.map(item => (item.id === 'settings'
+      ? {
+          ...item,
+          fields: item.fields.map(field => (field.key === 'key' ? {...field, options: settingsOptions} : field)),
+        }
+      : item)),
+    [settingsOptions],
+  );
+  const workflow = useMemo(
+    () => effectiveWorkflows.find(item => item.id === workflowId) ?? effectiveWorkflows[0],
+    [effectiveWorkflows, workflowId],
+  );
   const invocation = useMemo(() => buildInvocation(workflow.id, values), [workflow.id, values]);
 
   const chooseWorkflow = (selected: WorkflowDefinition): void => {
@@ -486,7 +554,7 @@ function App() {
       if (selected.id === 'analyze') initial.out = workspace;
       if (selected.id === 'decompile') initial.out = join(workspace, 'pseudocode.c');
     }
-    setWorkflow(selected);
+    setWorkflowId(selected.id);
     setValues(initial);
     setStatus('idle');
     setLines([]);
@@ -588,6 +656,7 @@ function App() {
       setDatabasePath(absolute);
       setCandidateOnly(false);
       setHideHelpers(true);
+      setSelectedSymbol(filterBrowserSymbols(parsed, false, true)[0]);
       setScreen('browser');
     } catch (error) {
       setLines([`! ${error instanceof Error ? error.message : String(error)}`]);
@@ -629,10 +698,16 @@ function App() {
         setStatus(signal ? 'cancelled' : code === 0 ? 'passed' : 'failed');
         const absolute = resolve(workspaceRoot, out);
         if (code === 0 && existsSync(absolute)) {
-          setArtifact({path: absolute, lines: readFileSync(absolute, 'utf8').replaceAll('\r\n', '\n').split('\n')});
-          setArtifactOffset(0);
-          setViewerReturn('function');
-          setScreen('viewer');
+          try {
+            setArtifact({path: absolute, lines: readFileSync(absolute, 'utf8').replaceAll('\r\n', '\n').split('\n')});
+            setArtifactOffset(0);
+            setViewerReturn('function');
+            setScreen('viewer');
+          } catch (error) {
+            setLines(current => [...current, `! ${error instanceof Error ? error.message : String(error)}`]);
+            setStatus('failed');
+            setScreen('result');
+          }
         } else {
           setScreen('result');
         }
@@ -652,12 +727,24 @@ function App() {
   const openPseudocode = (): void => {
     const path = pseudocodePath();
     if (!path || !existsSync(path)) return;
-    setArtifact({path, lines: readFileSync(path, 'utf8').replaceAll('\r\n', '\n').split('\n')});
-    setArtifactOffset(0);
-    setScreen('viewer');
+    try {
+      setArtifact({path, lines: readFileSync(path, 'utf8').replaceAll('\r\n', '\n').split('\n')});
+      setArtifactOffset(0);
+      setViewerReturn('result');
+      setScreen('viewer');
+    } catch (error) {
+      setLines([`! ${error instanceof Error ? error.message : String(error)}`]);
+      setStatus('failed');
+      setScreen('result');
+    }
   };
 
   useEffect(() => () => running.current?.cancel(), []);
+  useEffect(() => {
+    if (!database || screen !== 'browser') return;
+    const visible = filterBrowserSymbols(database, candidateOnly, hideHelpers);
+    setSelectedSymbol(current => (current && visible.includes(current) ? current : visible[0]));
+  }, [database, candidateOnly, hideHelpers, screen]);
 
   useInput((input, key) => {
     if ((screen === 'picker' || screen === 'menu') && input === 'q') exit();
@@ -695,16 +782,19 @@ function App() {
     }
     if (screen === 'viewer') {
       const page = Math.max(5, logHeight - 2);
+      const maxOffset = Math.max(0, (artifact?.lines.length ?? 0) - logHeight);
       if (input === 'q') exit();
       if (key.escape) setScreen(viewerReturn);
       if (key.upArrow) setArtifactOffset(current => Math.max(0, current - 1));
-      if (key.downArrow) setArtifactOffset(current => Math.min(Math.max(0, (artifact?.lines.length ?? 1) - page), current + 1));
+      if (key.downArrow) setArtifactOffset(current => Math.min(maxOffset, current + 1));
       if (key.pageUp) setArtifactOffset(current => Math.max(0, current - page));
-      if (key.pageDown) setArtifactOffset(current => Math.min(Math.max(0, (artifact?.lines.length ?? 1) - page), current + page));
+      if (key.pageDown) setArtifactOffset(current => Math.min(maxOffset, current + page));
     }
   });
 
-  const logHeight = Math.max(8, (((stdout as NodeJS.WriteStream | undefined)?.rows) ?? 24) - 12);
+  const terminalRows = (stdout as NodeJS.WriteStream | undefined)?.rows ?? 24;
+  const logHeight = Math.max(8, terminalRows - 12);
+  const menuLimit = Math.max(8, terminalRows - 14);
   const visibleLines = lines.slice(-logHeight);
 
   return (
@@ -719,19 +809,19 @@ function App() {
           }}
         />
       )}
-      {screen === 'menu' && <Menu target={target} onSelect={chooseWorkflow} />}
+      {screen === 'menu' && <Menu items={effectiveWorkflows} limit={menuLimit} target={target} onSelect={chooseWorkflow} />}
       {screen === 'form' && (
         <Form
           key={workflow.id}
           workflow={workflow}
           values={values}
           setValues={setValues}
-          onComplete={() => {
+          onComplete={finalValues => {
             if (workflow.id === 'browse') {
-              if (values.binary?.trim()) setTarget(resolve(workspaceRoot, values.binary));
-              openDatabase(values.ir);
+              if (finalValues.binary?.trim()) setTarget(resolve(workspaceRoot, finalValues.binary));
+              openDatabase(finalValues.ir);
             } else {
-              const selectedBinary = values.binary?.trim() || values.dll?.trim();
+              const selectedBinary = finalValues.binary?.trim() || finalValues.dll?.trim();
               if (selectedBinary) setTarget(resolve(workspaceRoot, selectedBinary));
               setScreen('preview');
             }
@@ -840,9 +930,14 @@ function App() {
   );
 }
 
-if (!process.stdin.isTTY) {
+if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
   console.error('windissect-tui requires an interactive terminal (TTY).');
   process.exitCode = 1;
 } else {
-  render(<App />, {exitOnCtrlC: false});
+  try {
+    render(<App />, {exitOnCtrlC: false});
+  } catch (error) {
+    console.error(`windissect-tui failed to start: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
 }
