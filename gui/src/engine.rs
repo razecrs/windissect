@@ -81,9 +81,14 @@ impl Engine {
             .unwrap_or_else(|| PathBuf::from(&cli_name));
 
         // The fleet owns symbol-server downloads. Shipped beside the GUI as
-        // windissect-fleet(.exe); in a checkout it is the root-level driver.
+        // windissect-fleet(.exe). In a checkout: where the README builds it (bin/),
+        // where the package scripts build it (target/release/), or the root-level driver.
+        let fleet_name = exe_name("windissect-fleet");
         let fleet = [
-            Some(exe_dir.join(exe_name("windissect-fleet"))),
+            Some(exe_dir.join(&fleet_name)),
+            repo.as_ref().map(|r| r.join("bin").join(&fleet_name)),
+            repo.as_ref()
+                .map(|r| r.join("target").join("release").join(&fleet_name)),
             repo.as_ref().map(|r| r.join(&cli_name)),
         ]
         .into_iter()
@@ -267,11 +272,20 @@ impl Engine {
         out
     }
 
-    /// The repository's README and docs/*.md, titled by their first heading.
+    /// README and docs/*.md, titled by their first heading: from the repository in a
+    /// checkout, else from beside the program, where the packages install them.
     pub fn docs(&self) -> Vec<Doc> {
-        let Some(repo) = &self.repo else {
-            return Vec::new();
+        let base = match &self.repo {
+            Some(repo) => repo.clone(),
+            None => match std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(Path::to_path_buf))
+            {
+                Some(dir) => dir,
+                None => return Vec::new(),
+            },
         };
+        let repo = &base;
         let mut paths = vec![repo.join("README.md")];
         let mut more: Vec<PathBuf> = std::fs::read_dir(repo.join("docs"))
             .into_iter()
@@ -542,10 +556,9 @@ fn mounted_system32(bases: &[PathBuf]) -> Vec<PathBuf> {
         for drive in drives {
             if let Some(dir) =
                 child_named(&drive, "windows").and_then(|w| child_named(&w, "system32"))
+                && !found.contains(&dir)
             {
-                if !found.contains(&dir) {
-                    found.push(dir);
-                }
+                found.push(dir);
             }
         }
     }

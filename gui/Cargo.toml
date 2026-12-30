@@ -1,8 +1,8 @@
 [package]
 name = "windissect-gui"
-version = "1.0.1"
+version = "1.5.0"
 edition = "2024"
-license = "AGPL-3.0-only"
+license = "MIT"
 description = "Desktop front end for the Windissect CLI"
 
 [[bin]]

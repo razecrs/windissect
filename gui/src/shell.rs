@@ -29,24 +29,10 @@ use crate::assets;
 use crate::discord::{self, Presence};
 use crate::engine::{Cancel, DllEntry, Doc, Engine, PdbInfo, human_size};
 use crate::ir::{self, Detail, Summary, Tone};
+use crate::settings::Kind as PrefKind;
+use crate::theme::{mono, pal};
 
-// ---- palette -----------------------------------------------------------------
-const EDITOR: u32 = 0x0e1013;
-const CHROME: u32 = 0x15181d;
-const RAISED: u32 = 0x1c2027;
-const HOVER: u32 = 0x22272f;
-const SELECT: u32 = 0x1d2a42;
-const LINE: u32 = 0x262b33;
-const TEXT: u32 = 0xd7dae0;
-const MUTED: u32 = 0x8a919c;
-const FAINT: u32 = 0x5d6470;
-const ACCENT: u32 = 0x6d9cff;
-const GOOD: u32 = 0x5fd4a0;
-const WARN: u32 = 0xe6b450;
-const BAD: u32 = 0xff7a85;
-const MONO: &str = "Cascadia Mono";
-/// The mark's colour (matte periwinkle, as in assets/brand).
-const MARK: u32 = 0xc9d6f2;
+// ---- palette: see theme.rs (settings.json "theme" and "font") ----------------
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -66,13 +52,31 @@ struct Module {
     size: u64,
 }
 
+/// A folder the `electron` command can read: an app install (resources/app.asar or an
+/// unpacked resources/app) or an app source tree (package.json).
+fn is_electron_dir(path: &Path) -> bool {
+    path.join("resources").join("app.asar").is_file()
+        || path.join("resources").join("app").is_dir()
+        || path.join("package.json").is_file()
+}
+
 impl Module {
-    fn from_path(path: PathBuf) -> Option<Self> {
-        let name = path.file_name()?.to_string_lossy().into_owned();
+    /// The module a dropped or chosen path is, or why it cannot be opened.
+    fn from_path(path: PathBuf) -> Result<Self, String> {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return Err(format!("{} has no file name", path.display()));
+        };
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        if path.is_dir() && !is_electron_dir(&path) {
+            return Err(format!(
+                "{} is a folder but not an Electron app (no resources/app.asar, resources/app or \
+                 package.json); open a DLL, EXE, .winmd or IR file from it instead",
+                path.display()
+            ));
+        }
         let kind = if path.is_dir() || ext == "asar" || name.eq_ignore_ascii_case("index.js") {
             Kind::Electron
         } else if ext == "winmd" {
@@ -87,7 +91,7 @@ impl Module {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.clone());
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Some(Self {
+        Ok(Self {
             path,
             name,
             stem,
@@ -121,6 +125,10 @@ enum Tab {
     Section(usize),
     /// A document; usize::MAX is the built-in guide.
     Doc(usize),
+    /// settings.json, as a form (the same file `windissect settings` and the TUI edit).
+    Settings,
+    /// Every CLI command as a form, from `windissect commands --json`.
+    Commands,
 }
 
 const GUIDE_DOC: usize = usize::MAX;
@@ -184,13 +192,24 @@ const TOOLS: [(&str, &str, &str); 7] = [
     ("Strings", "binary", "printable ASCII and UTF-16"),
 ];
 
+/// Whether a tool means anything for this kind of input. Strings scans a binary, so not an
+/// IR file or an Electron folder; headers, symbol tables and Rust bindings describe a native
+/// PE's ABI, which WinRT metadata and Electron apps do not have.
+fn tool_applies(tool: &str, kind: Kind) -> bool {
+    match tool {
+        "Strings" => kind == Kind::Pe,
+        "C++ headers" | "C symbol table" | "Rust bindings" => matches!(kind, Kind::Pe | Kind::Ir),
+        _ => true,
+    }
+}
+
 fn section_icon(title: &str) -> &'static str {
     match title {
         "Symbols" => "hash",
         "Functions" => "braces",
         "Types" => "layers",
         "VTables" => "list-tree",
-        "Classes" => "boxes",
+        "Classes" | "Reflected classes" => "boxes",
         "Enums" => "binary",
         "Claims" => "shield-check",
         "Conflicts" => "triangle-alert",
@@ -242,6 +261,22 @@ pub struct Shell {
     section_scroll: UniformListScrollHandle,
     goto_open: bool,
     goto_query: Entity<InputState>,
+    /// The Settings page's working copy of settings.json, and one input per text-like key.
+    prefs: crate::settings::Settings,
+    pref_inputs: Vec<(&'static str, Entity<InputState>)>,
+    /// The last save's outcome on the Settings page: (ok, message).
+    prefs_note: Option<(bool, String)>,
+    /// The All commands page: the CLI's description of itself (None while it is read),
+    /// the chosen command and subcommand, and the form for it.
+    cli_schema: Option<Result<Arc<crate::commands::Schema>, String>>,
+    cmd_selected: Option<(usize, Option<usize>)>,
+    cmd_inputs: Vec<(String, Entity<InputState>)>,
+    /// Choices and switches; text lives in `cmd_inputs`.
+    cmd_form: crate::commands::Form,
+    /// Picked paths waiting for a window to put them in their inputs: (argument, path).
+    cmd_pending: Vec<(String, String)>,
+    /// A `settings` command ran, so the Settings page reloads the file on the next frame.
+    prefs_stale: bool,
     /// (section, row) matches, best first.
     goto_results: Vec<(usize, usize)>,
     goto_index: usize,
@@ -250,6 +285,9 @@ pub struct Shell {
     presence_last: Option<Option<discord::Activity>>,
     /// Unix seconds when the current module was opened (Discord's "elapsed").
     opened_at: Option<u64>,
+    /// Gentle falling snow overlay state and its animation timer task (None when off).
+    snow: crate::snow::Snow,
+    snow_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -279,6 +317,21 @@ impl Shell {
                 }
             }),
         ];
+        let prefs = crate::settings::Settings::load_or_default();
+        let pref_inputs = crate::settings::KEYS
+            .iter()
+            .filter(|k| !matches!(k.kind, PrefKind::Bool | PrefKind::Choice(_)))
+            .map(|k| {
+                let text = pref_text(&prefs, k.name);
+                let hint = pref_hint(k);
+                let state = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(hint);
+                    state.set_value(text, window, cx);
+                    state
+                });
+                (k.name, state)
+            })
+            .collect();
         let docs = engine.docs();
         let mut shell = Self {
             engine,
@@ -314,12 +367,23 @@ impl Shell {
             section_scroll: UniformListScrollHandle::new(),
             goto_open: false,
             goto_query,
+            prefs,
+            pref_inputs,
+            prefs_note: None,
+            cli_schema: None,
+            cmd_selected: None,
+            cmd_inputs: Vec::new(),
+            cmd_form: crate::commands::Form::default(),
+            cmd_pending: Vec::new(),
+            prefs_stale: false,
             goto_results: Vec::new(),
             goto_index: 0,
             discord: discord::Settings::load(),
             presence: None,
             presence_last: None,
             opened_at: None,
+            snow: crate::snow::Snow::new(),
+            snow_task: None,
             _subscriptions: subscriptions,
         };
         shell.focus.focus(window, cx);
@@ -327,9 +391,11 @@ impl Shell {
         shell.note(format!("engine: {cli}"));
         shell.note(format!("workspace: {}", shell.engine.workspace.display()));
         if shell.engine.fleet.is_none() {
-            shell.note("PDB download needs the fleet driver from a Windissect checkout; exports-only analysis still works".into());
+            shell.note("PDB download needs windissect-fleet beside this program (the installer and release archives ship it); exports-only analysis still works".into());
         }
         shell.start_presence();
+        shell.sync_snow(cx);
+        shell.load_cli_schema(cx);
         // `windissect-gui <file>`: open it straight away (also how "Open with" arrives).
         if let Some(path) = std::env::args_os()
             .nth(1)
@@ -380,9 +446,11 @@ impl Shell {
             self.doc_cache
                 .entry(d)
                 .or_insert_with(|| match docs.get(d) {
-                    Some(doc) => std::fs::read_to_string(&doc.path)
-                        .unwrap_or_default()
-                        .into(),
+                    // Local images inline, so the text view can draw them.
+                    Some(doc) => crate::assets::inline_doc_images(
+                        &std::fs::read_to_string(&doc.path).unwrap_or_default(),
+                    )
+                    .into(),
                     None => GUIDE.into(),
                 });
         }
@@ -516,10 +584,23 @@ impl Shell {
 
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.busy {
+            // Say why nothing happened rather than dropping the click.
+            self.note(format!(
+                "\u{2717} Not opening {}: a job is running; wait for it or cancel it first",
+                path.display()
+            ));
+            self.panel_open = true;
+            cx.notify();
             return;
         }
-        let Some(module) = Module::from_path(path) else {
-            return;
+        let module = match Module::from_path(path) {
+            Ok(module) => module,
+            Err(why) => {
+                self.note(format!("\u{2717} {why}"));
+                self.panel_open = true;
+                cx.notify();
+                return;
+            }
         };
         self.note(format!("\u{25b8} {}", module.path.display()));
         self.opened_at = Some(discord::unix_now());
@@ -941,13 +1022,7 @@ impl Shell {
         if !self.discord.presence {
             return;
         }
-        match self.discord.client_id.clone() {
-            Some(id) => self.presence = Some(Presence::start(id)),
-            None => self.note(format!(
-                "Discord presence is off: no client ID. Set WINDISSECT_DISCORD_CLIENT_ID or \"discord_client_id\" in {} (see gui/DISCORD.md); \"discord_show_names\": false hides module and class names.",
-                discord::Settings::path_display()
-            )),
-        }
+        self.presence = Some(Presence::start(self.discord.client_id.clone()));
     }
 
     fn toggle_presence(&mut self, cx: &mut Context<Self>) {
@@ -1070,6 +1145,767 @@ impl Shell {
             }
             cx.notify();
         });
+    }
+
+    /// Save the Settings page: the inputs' text and the switches' and choices' values, each
+    /// checked against its key's type; nothing is written while any is invalid.
+    fn save_prefs(&mut self, cx: &mut Context<Self>) {
+        // Start from the file, so a sidebar toggle saved meanwhile is not undone.
+        let mut draft = match crate::settings::Settings::load() {
+            Ok(file) => file,
+            Err(e) => {
+                self.prefs_note = Some((false, e));
+                cx.notify();
+                return;
+            }
+        };
+        let mut errors = Vec::new();
+        for key in crate::settings::KEYS {
+            if matches!(key.kind, PrefKind::Bool | PrefKind::Choice(_)) {
+                let value = if self.prefs.is_set(key.name) {
+                    self.prefs.get(key.name)
+                } else {
+                    serde_json::Value::Null
+                };
+                if let Err(e) = draft.set_value(key.name, value) {
+                    errors.push(e);
+                }
+            }
+        }
+        for (name, input) in &self.pref_inputs {
+            let text = input.read(cx).value().to_string();
+            if let Err(e) = draft.set_text(name, &text) {
+                errors.push(e);
+            }
+        }
+        if !errors.is_empty() {
+            self.prefs_note = Some((false, errors.join("; ")));
+            cx.notify();
+            return;
+        }
+        match draft.save() {
+            Ok(path) => {
+                self.prefs = draft;
+                self.apply_prefs(cx);
+                self.prefs_note = Some((true, format!("Saved to {}", path.display())));
+            }
+            Err(e) => self.prefs_note = Some((false, e)),
+        }
+        cx.notify();
+    }
+
+    fn winter_enabled(&self) -> bool {
+        self.prefs.bool("winter")
+    }
+
+    /// Start or stop the falling snow timer so disabling `winter` causes zero wakeups.
+    fn sync_snow(&mut self, cx: &mut Context<Self>) {
+        if self.winter_enabled() {
+            if self.snow_task.is_none() {
+                self.snow.resume();
+                self.snow_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(crate::snow::FRAME_INTERVAL)
+                            .await;
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                if !this.winter_enabled() {
+                                    this.snow_task = None;
+                                    return false;
+                                }
+                                this.snow.tick();
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.snow_task = None;
+        }
+    }
+
+    /// Put the page back to what the file says.
+    fn revert_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::settings::Settings::load() {
+            Ok(file) => {
+                self.prefs = file;
+                for (name, input) in &self.pref_inputs {
+                    let text = pref_text(&self.prefs, name);
+                    input.update(cx, |state, cx| state.set_value(text, window, cx));
+                }
+                crate::theme::apply_settings(&self.prefs, cx);
+                self.sync_snow(cx);
+                self.prefs_note = Some((true, "Reloaded from the file".into()));
+            }
+            Err(e) => self.prefs_note = Some((false, e)),
+        }
+        cx.notify();
+    }
+
+    /// Follow saved settings everywhere they matter: theme, workspace, Discord, snow.
+    fn apply_prefs(&mut self, cx: &mut Context<Self>) {
+        crate::theme::apply_settings(&self.prefs, cx);
+        self.sync_snow(cx);
+        if let Some(ws) = self
+            .prefs
+            .text("workspace")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            && ws != self.engine.workspace
+        {
+            match std::fs::create_dir_all(ws.join("ir")) {
+                Ok(()) => {
+                    self.note(format!("workspace: {}", ws.display()));
+                    self.engine.workspace = ws;
+                }
+                Err(e) => self.note(format!("\u{2717} workspace {}: {e}", ws.display())),
+            }
+        }
+        self.discord = discord::Settings::load();
+        self.start_presence();
+    }
+
+    /// Open settings.json in the program the system opens .json with.
+    fn open_settings_file(&mut self) {
+        let Some(path) = crate::settings::path() else {
+            self.note("\u{2717} no per-user settings folder".into());
+            return;
+        };
+        if !path.exists()
+            && let Err(e) = self.prefs.save()
+        {
+            self.note(format!("\u{2717} {e}"));
+            return;
+        }
+        let result = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(&path)
+                .spawn()
+        } else {
+            std::process::Command::new("xdg-open").arg(&path).spawn()
+        };
+        if let Err(err) = result {
+            self.note(format!("\u{2717} could not open {}: {err}", path.display()));
+        }
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let file = crate::settings::path().map_or_else(
+            || "(no settings folder)".into(),
+            |p| p.display().to_string(),
+        );
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon("wrench", pal().accent))
+            .child(
+                div()
+                    .text_base()
+                    .text_color(rgb(pal().text))
+                    .child("Settings"),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("prefs-save")
+                    .primary()
+                    .small()
+                    .label("Save")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_prefs(cx))),
+            )
+            .child(
+                Button::new("prefs-revert")
+                    .ghost()
+                    .small()
+                    .label("Revert")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.revert_prefs(window, cx)
+                    })),
+            )
+            .child(
+                Button::new("prefs-file")
+                    .outline()
+                    .small()
+                    .label("Open settings.json")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.open_settings_file())),
+            );
+        let mut rows = Vec::new();
+        for (i, key) in crate::settings::KEYS.iter().enumerate() {
+            let name = key.name;
+            let editor: AnyElement = match key.kind {
+                PrefKind::Bool => Switch::new(("pref-bool", i))
+                    .checked(self.prefs.bool(name))
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        let _ = this.prefs.set_value(name, serde_json::json!(*checked));
+                        if name == "winter" {
+                            this.sync_snow(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                PrefKind::Choice(options) => {
+                    let current = self.prefs.text(name).unwrap_or_default();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(options.iter().enumerate().map(|(j, option)| {
+                            let option: &'static str = option;
+                            let button = Button::new(("pref-choice", i * 100 + j))
+                                .small()
+                                .label(option);
+                            let button = if current == option {
+                                button.primary()
+                            } else {
+                                button.ghost()
+                            };
+                            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let _ = this.prefs.set_value(name, serde_json::json!(option));
+                                // A theme shows at once; Save keeps it, Revert undoes it.
+                                if name == "theme" {
+                                    crate::theme::apply_settings(&this.prefs, cx);
+                                }
+                                cx.notify();
+                            }))
+                        }))
+                        .into_any_element()
+                }
+                _ => match self.pref_inputs.iter().find(|(n, _)| *n == name) {
+                    Some((_, input)) => div()
+                        .w(px(520.))
+                        .child(Input::new(input).small())
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                },
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(pal().line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(mono())
+                                    .text_sm()
+                                    .text_color(rgb(pal().text))
+                                    .child(name),
+                            )
+                            .when(!self.prefs.is_set(name), |d| d.child(caption("default"))),
+                    )
+                    .child(caption(key.description))
+                    .child(div().pt_1().child(editor)),
+            );
+        }
+        let note = self.prefs_note.clone().map(|(ok, text)| {
+            div()
+                .text_sm()
+                .text_color(rgb(if ok { pal().good } else { pal().bad }))
+                .child(text)
+        });
+        let unknown = self.prefs.unknown_keys();
+        div().size_full().child(
+            div()
+                .id("settings-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .px_8()
+                .py_6()
+                .child(
+                    div()
+                        .max_w(px(860.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(header)
+                        .child(caption(format!(
+                            "{file} \u{b7} shared with `windissect settings` and the TUI; edits there show here after Revert"
+                        )))
+                        .children(note)
+                        .when(!unknown.is_empty(), |d| {
+                            d.child(caption(format!(
+                                "Kept but not known to this version: {}",
+                                unknown.join(", ")
+                            )))
+                        })
+                        .children(rows),
+                ),
+        )
+    }
+
+    // ---- all commands ------------------------------------------------------
+
+    /// Ask the CLI to describe itself; the All commands page is built from the answer.
+    fn load_cli_schema(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let run = cx
+                .background_executor()
+                .spawn(async move { engine.cli(["commands", "--json"]) })
+                .await;
+            let parsed = serde_json::from_str::<crate::commands::Schema>(run.text.trim())
+                .map(Arc::new)
+                .map_err(|_| {
+                    let first = run.text.lines().next().unwrap_or("").trim().to_string();
+                    format!(
+                        "The engine did not describe its commands (it may be older than this GUI): {first}"
+                    )
+                });
+            let _ = this.update(cx, |this, cx| {
+                this.cli_schema = Some(parsed);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_command(
+        &mut self,
+        index: usize,
+        sub: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(schema)) = self.cli_schema.clone() else {
+            return;
+        };
+        let Some(command) = schema.commands.get(index) else {
+            return;
+        };
+        // A command with actions (settings) starts on its first one.
+        let sub = sub
+            .filter(|s| *s < command.subcommands.len())
+            .or_else(|| (!command.subcommands.is_empty()).then_some(0));
+        let target = sub
+            .and_then(|s| command.subcommands.get(s))
+            .unwrap_or(command);
+        let ir = self.ready_ir().map(|p| p.display().to_string());
+        let binary = self
+            .module
+            .as_ref()
+            .filter(|m| !matches!(m.kind, Kind::Ir))
+            .map(|m| m.path.display().to_string());
+        let mut form = crate::commands::Form::default();
+        let mut inputs = Vec::new();
+        for arg in &target.args {
+            if !arg.choices.is_empty() {
+                if let Some(d) = &arg.default {
+                    form.choice.insert(arg.id.clone(), d.clone());
+                }
+                continue;
+            }
+            if !arg.is_text() {
+                continue;
+            }
+            let hint = match (&arg.default, arg.multiple) {
+                (Some(d), _) => format!("default: {d}"),
+                (None, true) => "one or more, separated by commas".into(),
+                (None, false) if arg.required => "required".into(),
+                (None, false) => "optional".into(),
+            };
+            let start = crate::commands::prefill(arg, ir.as_deref(), binary.as_deref());
+            let state = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder(hint);
+                if let Some(start) = start {
+                    state.set_value(start, window, cx);
+                }
+                state
+            });
+            inputs.push((arg.id.clone(), state));
+        }
+        self.cmd_form = form;
+        self.cmd_inputs = inputs;
+        self.cmd_pending.clear();
+        self.cmd_selected = Some((index, sub));
+        cx.notify();
+    }
+
+    /// The form as entered: the inputs' text plus the choices and switches.
+    fn cmd_snapshot(&self, cx: &App) -> crate::commands::Form {
+        let mut form = self.cmd_form.clone();
+        for (id, input) in &self.cmd_inputs {
+            form.text
+                .insert(id.clone(), input.read(cx).value().to_string());
+        }
+        form
+    }
+
+    /// The chosen command's name and the arguments the form makes (or what is missing).
+    fn cmd_invocation(&self, cx: &App) -> Option<(String, Result<Vec<String>, String>)> {
+        let Some(Ok(schema)) = &self.cli_schema else {
+            return None;
+        };
+        let (index, sub) = self.cmd_selected?;
+        let command = schema.commands.get(index)?;
+        let sub = sub.and_then(|s| command.subcommands.get(s));
+        let form = self.cmd_snapshot(cx);
+        Some((
+            command.name.clone(),
+            crate::commands::build(command, sub, &form),
+        ))
+    }
+
+    fn run_command(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            self.note("\u{2717} a job is running; wait for it or cancel it first".into());
+            cx.notify();
+            return;
+        }
+        let Some((name, built)) = self.cmd_invocation(cx) else {
+            return;
+        };
+        let args = match built {
+            Ok(args) => args,
+            Err(why) => {
+                self.note(format!("\u{2717} {name}: {why}"));
+                self.panel_open = true;
+                cx.notify();
+                return;
+            }
+        };
+        let engine = self.engine.clone();
+        let (tx, rx) = async_channel::unbounded::<Event>();
+        let cancel = self.begin_job(cx);
+        let job_cancel = cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let job = cx.background_executor().spawn(async move {
+                stream_step(&engine, &engine.cli, &args, &tx, &job_cancel, None)
+            });
+            Self::pump(&this, rx, cx).await;
+            let ok = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let cancelled = cancel.is_cancelled();
+                this.end_job();
+                this.note(if cancelled {
+                    format!("\u{2717} {name} cancelled")
+                } else if ok {
+                    format!("\u{2713} {name} finished")
+                } else {
+                    format!("\u{2717} {name} failed")
+                });
+                if name == "settings" {
+                    this.prefs_stale = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put a picked path in its argument's input; for list arguments, add it to the list.
+    fn apply_cmd_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = std::mem::take(&mut self.cmd_pending);
+        for (id, path) in pending {
+            let multiple = self.cmd_target_arg(&id).is_some_and(|a| a.multiple);
+            if let Some((_, input)) = self.cmd_inputs.iter().find(|(i, _)| *i == id) {
+                let current = input.read(cx).value().trim().to_string();
+                let value = if multiple && !current.is_empty() {
+                    format!("{current}, {path}")
+                } else {
+                    path
+                };
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn cmd_target_arg(&self, id: &str) -> Option<crate::commands::Arg> {
+        let Some(Ok(schema)) = &self.cli_schema else {
+            return None;
+        };
+        let (index, sub) = self.cmd_selected?;
+        let command = schema.commands.get(index)?;
+        let target = sub
+            .and_then(|s| command.subcommands.get(s))
+            .unwrap_or(command);
+        target.args.iter().find(|a| a.id == id).cloned()
+    }
+
+    fn render_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.apply_cmd_pending(window, cx);
+        let schema = match &self.cli_schema {
+            None => {
+                return div()
+                    .size_full()
+                    .p_8()
+                    .child(caption("Reading the engine's commands\u{2026}"));
+            }
+            Some(Err(why)) => {
+                return div().size_full().p_8().child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(pal().bad))
+                        .child(why.clone()),
+                );
+            }
+            Some(Ok(schema)) => schema.clone(),
+        };
+        let selected = self.cmd_selected;
+        let list = div()
+            .id("cmd-list")
+            .w(px(250.))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(rgb(pal().line))
+            .py_2()
+            .children(schema.commands.iter().enumerate().map(|(i, c)| {
+                let active = selected.is_some_and(|(s, _)| s == i);
+                div()
+                    .id(("cmd-row", i))
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(pal().select)))
+                    .hover(|d| d.bg(rgb(pal().hover)))
+                    .child(
+                        div()
+                            .font_family(mono())
+                            .text_sm()
+                            .text_color(rgb(pal().text))
+                            .child(c.name.clone()),
+                    )
+                    .child(caption(c.about.clone().unwrap_or_default()).truncate())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_command(i, None, window, cx);
+                    }))
+            }));
+        let body = match selected.and_then(|(i, s)| schema.commands.get(i).map(|c| (i, s, c))) {
+            None => div().p_8().flex().flex_col().gap_2().child(caption(format!(
+                "Every command of windissect {} as a form. Pick one on the left; it runs with \
+                 the same engine and streams into the Output panel. The CLI and the TUI have \
+                 the same commands.",
+                schema.version
+            ))),
+            Some((index, sub, command)) => self.render_command_form(index, sub, command, cx),
+        };
+        div().size_full().flex().child(list).child(
+            div()
+                .id("cmd-form-scroll")
+                .flex_1()
+                .h_full()
+                .overflow_y_scroll()
+                .child(body),
+        )
+    }
+
+    fn render_command_form(
+        &mut self,
+        index: usize,
+        sub: Option<usize>,
+        command: &crate::commands::Command,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let target = sub
+            .and_then(|s| command.subcommands.get(s))
+            .unwrap_or(command);
+        let subs =
+            (!command.subcommands.is_empty()).then(|| {
+                div().flex().flex_wrap().gap_1().children(
+                    command.subcommands.iter().enumerate().map(|(j, s)| {
+                        let button = Button::new(("cmd-sub", j)).small().label(s.name.clone());
+                        let button = if sub == Some(j) {
+                            button.primary()
+                        } else {
+                            button.ghost()
+                        };
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.select_command(index, Some(j), window, cx);
+                        }))
+                    }),
+                )
+            });
+        let mut rows = Vec::new();
+        for (k, arg) in target.args.iter().enumerate() {
+            let id = arg.id.clone();
+            let editor: AnyElement = if arg.flag {
+                let on = self.cmd_form.flags.contains(&id);
+                Switch::new(("cmd-flag", k))
+                    .checked(on)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        if *checked {
+                            this.cmd_form.flags.insert(id.clone());
+                        } else {
+                            this.cmd_form.flags.remove(&id);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else if !arg.choices.is_empty() {
+                let current = self.cmd_form.choice.get(&id).cloned().unwrap_or_default();
+                let required = arg.required;
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(arg.choices.iter().enumerate().map(|(j, option)| {
+                        let button = Button::new(("cmd-choice", k * 100 + j))
+                            .small()
+                            .label(option.clone());
+                        let on = current == *option;
+                        let button = if on { button.primary() } else { button.ghost() };
+                        let id = id.clone();
+                        let option = option.clone();
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            // An optional choice clicked again goes back to unset.
+                            if on && !required {
+                                this.cmd_form.choice.remove(&id);
+                            } else {
+                                this.cmd_form.choice.insert(id.clone(), option.clone());
+                            }
+                            cx.notify();
+                        }))
+                    }))
+                    .into_any_element()
+            } else {
+                let input = self
+                    .cmd_inputs
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, s)| s.clone());
+                let pickers = arg.path.then(|| {
+                    let (file_id, dir_id) = (id.clone(), id.clone());
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("cmd-file", k))
+                                .ghost()
+                                .small()
+                                .label("File\u{2026}")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let id = file_id.clone();
+                                    this.pick_path(false, "Choose", cx, move |this, p, cx| {
+                                        this.cmd_pending.push((id, p.display().to_string()));
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new(("cmd-dir", k))
+                                .ghost()
+                                .small()
+                                .label("Folder\u{2026}")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let id = dir_id.clone();
+                                    this.pick_path(true, "Choose", cx, move |this, p, cx| {
+                                        this.cmd_pending.push((id, p.display().to_string()));
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(input.map(|s| div().w(px(520.)).child(Input::new(&s).small())))
+                    .children(pickers)
+                    .into_any_element()
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(pal().line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(mono())
+                                    .text_sm()
+                                    .text_color(rgb(pal().text))
+                                    .child(arg.label()),
+                            )
+                            .when(arg.required, |d| d.child(caption("required"))),
+                    )
+                    .children(arg.help.clone().map(caption))
+                    .child(div().pt_1().child(editor)),
+            );
+        }
+        let invocation = self.cmd_invocation(cx);
+        let (line, ready) = match &invocation {
+            Some((_, Ok(args))) => (crate::commands::display(args), true),
+            Some((name, Err(why))) => (format!("{name}: {why}"), false),
+            None => (String::new(), false),
+        };
+        let copy_line = line.clone();
+        let run = Button::new("cmd-run")
+            .primary()
+            .small()
+            .label("Run")
+            .disabled(!ready || self.busy)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_command(cx)));
+        let copy = Button::new("cmd-copy")
+            .ghost()
+            .small()
+            .label("Copy command")
+            .disabled(!ready)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.copy(copy_line.clone(), cx);
+            }));
+        div()
+            .px_8()
+            .py_6()
+            .max_w(px(900.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("terminal", pal().accent))
+                    .child(
+                        div()
+                            .font_family(mono())
+                            .text_base()
+                            .text_color(rgb(pal().text))
+                            .child(command.name.clone()),
+                    ),
+            )
+            .children(command.about.clone().map(caption))
+            .children(subs)
+            .when(sub.is_some(), |d| {
+                d.children(target.about.clone().map(caption))
+            })
+            .children(rows)
+            .when(target.args.is_empty(), |d| {
+                d.child(caption("No arguments."))
+            })
+            .child(
+                div()
+                    .mt_3()
+                    .p_2()
+                    .bg(rgb(pal().raised))
+                    .font_family(mono())
+                    .text_sm()
+                    .text_color(rgb(if ready { pal().text } else { pal().muted }))
+                    .child(line),
+            )
+            .child(div().flex().gap_2().child(run).child(copy))
     }
 
     fn open_workspace(&mut self) {
@@ -1198,7 +2034,7 @@ fn run_pipeline(
         (Kind::Pe, true) => {
             let Some(fleet) = engine.fleet.clone() else {
                 return Err(
-                    "PDB download needs the fleet driver from a Windissect checkout".into(),
+                    "PDB download needs windissect-fleet beside this program (the installer and release archives ship it)".into(),
                 );
             };
             vec![(
@@ -1218,6 +2054,8 @@ fn run_pipeline(
             (
                 "Extracting\u{2026}",
                 engine.cli.clone(),
+                // Compact: extract keeps the function list without its instruction streams
+                // (a 40x smaller IR for shell32), so the Functions tab is still filled.
                 vec![
                     "extract".into(),
                     module.path.display().to_string(),
@@ -1266,13 +2104,11 @@ fn run_pipeline(
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let name = program
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            // The step names what was being done; the first argument would be an option
+            // (`--root`) for the fleet.
             return Err(format!(
-                "{name} {} failed; see Output",
-                args.first().cloned().unwrap_or_default()
+                "{} failed; see Output",
+                step.trim_end_matches('\u{2026}')
             ));
         }
     }
@@ -1354,16 +2190,53 @@ fn icon(name: &str, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
+/// A setting's saved value as input text (empty when unset, so the default shows as hint).
+fn pref_text(prefs: &crate::settings::Settings, name: &str) -> String {
+    if !prefs.is_set(name) {
+        return String::new();
+    }
+    match prefs.get(name) {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// What an empty input stands for: the key's default.
+fn pref_hint(key: &crate::settings::Key) -> String {
+    match (key.default)() {
+        serde_json::Value::Null => "not set".into(),
+        serde_json::Value::String(s) => format!("default: {s}"),
+        serde_json::Value::Array(items) => format!(
+            "default: {}",
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => format!("default: {other}"),
+    }
+}
+
 fn caption(text: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(rgb(FAINT)).child(text.into())
+    div()
+        .text_xs()
+        .text_color(rgb(pal().faint))
+        .child(text.into())
 }
 
 fn tone_color(tone: Tone) -> u32 {
     match tone {
-        Tone::Good => GOOD,
-        Tone::Neutral => MUTED,
-        Tone::Weak => WARN,
-        Tone::Bad => BAD,
+        Tone::Good => pal().good,
+        Tone::Neutral => pal().muted,
+        Tone::Weak => pal().warn,
+        Tone::Bad => pal().bad,
     }
 }
 
@@ -1387,34 +2260,34 @@ fn side_row(
         .rounded(px(4.))
         .text_sm()
         .text_color(rgb(if !enabled {
-            FAINT
+            pal().faint
         } else if active {
-            TEXT
+            pal().text
         } else {
-            MUTED
+            pal().muted
         }))
-        .when(active, |d| d.bg(rgb(SELECT)))
+        .when(active, |d| d.bg(rgb(pal().select)))
         .when(enabled && !active, |d| {
-            d.hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            d.hover(|s| s.bg(rgb(pal().hover)).text_color(rgb(pal().text)))
         })
         .when(enabled, |d| d.cursor_pointer())
         .child(icon(
             glyph,
             if active {
-                ACCENT
+                pal().accent
             } else if enabled {
-                MUTED
+                pal().muted
             } else {
-                FAINT
+                pal().faint
             },
         ))
         .child(div().flex_1().min_w_0().truncate().child(text.into()))
         .when(!right.is_empty(), |d| {
             d.child(
                 div()
-                    .font_family(MONO)
+                    .font_family(mono())
                     .text_xs()
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(pal().faint))
                     .child(right),
             )
         })
@@ -1429,7 +2302,7 @@ fn panel_header(title: &'static str) -> Div {
         .items_center()
         .gap_2()
         .text_xs()
-        .text_color(rgb(FAINT))
+        .text_color(rgb(pal().faint))
         .child(title)
 }
 
@@ -1447,15 +2320,15 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .border_l_2()
-                .border_color(rgb(if active { ACCENT } else { CHROME }))
+                .border_color(rgb(if active { pal().accent } else { pal().chrome }))
                 .cursor_pointer()
                 .child(
                     svg()
                         .path(assets::icon(glyph))
                         .size(px(20.))
-                        .text_color(rgb(if active { TEXT } else { FAINT })),
+                        .text_color(rgb(if active { pal().text } else { pal().faint })),
                 )
-                .hover(|s| s.bg(rgb(RAISED)))
+                .hover(|s| s.bg(rgb(pal().raised)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.activity = activity;
                     cx.notify();
@@ -1467,9 +2340,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(CHROME))
+            .bg(rgb(pal().chrome))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(pal().line))
             .child(
                 div()
                     .size(px(44.))
@@ -1480,7 +2353,7 @@ impl Shell {
                         svg()
                             .path(assets::icon("windissect-mark"))
                             .size(px(24.))
-                            .text_color(rgb(MARK)),
+                            .text_color(rgb(pal().mark)),
                     ),
             )
             .child(item(
@@ -1522,9 +2395,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(CHROME))
+            .bg(rgb(pal().chrome))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(pal().line))
             .child(panel_header(title))
             .child(body)
     }
@@ -1607,7 +2480,7 @@ impl Shell {
                         .pl(px(34.))
                         .py_1()
                         .text_xs()
-                        .text_color(rgb(BAD))
+                        .text_color(rgb(pal().bad))
                         .child("analysis failed"),
                 );
             }
@@ -1642,8 +2515,10 @@ impl Shell {
 
     fn render_tool_list(&mut self, cx: &mut Context<Self>) -> Div {
         let ready = self.ready_ir().is_some() && !self.busy;
+        let kind = self.module.as_ref().map(|m| m.kind);
         let rows = TOOLS
             .iter()
+            .filter(|(name, _, _)| kind.is_none_or(|k| tool_applies(name, k)))
             .map(|(name, glyph, hint)| {
                 let name: &'static str = name;
                 div()
@@ -1663,15 +2538,40 @@ impl Shell {
             .flex_col()
             .child(div().flex().flex_col().children(rows))
             .child(div().flex_1())
+            .child(
+                side_row(
+                    "open-commands",
+                    "terminal",
+                    "All commands",
+                    String::new(),
+                    self.tabs.get(self.active) == Some(&Tab::Commands),
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_tab(Tab::Commands, cx))),
+            )
             .child(div().px_3().pb_1().child(caption("DISCORD")))
+            .child(
+                side_row(
+                    "open-settings",
+                    "wrench",
+                    "Settings",
+                    String::new(),
+                    self.tabs.get(self.active) == Some(&Tab::Settings),
+                    true,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // Fresh from the file each time the page opens.
+                    this.revert_prefs(window, cx);
+                    this.prefs_note = None;
+                    this.open_tab(Tab::Settings, cx);
+                })),
+            )
             .child(
                 side_row(
                     "discord-presence",
                     "terminal",
                     "Discord presence",
-                    if self.discord.client_id.is_none() {
-                        "no ID".into()
-                    } else if self.discord.presence {
+                    if self.discord.presence {
                         "on".into()
                     } else {
                         "off".into()
@@ -1773,6 +2673,8 @@ impl Shell {
                             .get(d)
                             .map_or("Start here".into(), |doc| doc.title.clone()),
                     ),
+                    Tab::Settings => ("wrench", "Settings".into()),
+                    Tab::Commands => ("terminal", "All commands".into()),
                 };
                 div()
                     .id(("tab", i))
@@ -1782,26 +2684,26 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .border_r_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(if active { EDITOR } else { CHROME }))
-                    .when(active, |d| d.border_t_1().border_color(rgb(ACCENT)))
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(if active { pal().editor } else { pal().chrome }))
+                    .when(active, |d| d.border_t_1().border_color(rgb(pal().accent)))
                     .text_sm()
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
+                    .text_color(rgb(if active { pal().text } else { pal().muted }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.activate(i, cx)))
-                    .child(icon(glyph, if active { ACCENT } else { FAINT }))
+                    .child(icon(glyph, if active { pal().accent } else { pal().faint }))
                     .child(title)
                     .when(tab != Tab::Start, |d| {
                         d.child(
                             div()
                                 .id(("close", i))
                                 .rounded(px(3.))
-                                .hover(|s| s.bg(rgb(HOVER)))
+                                .hover(|s| s.bg(rgb(pal().hover)))
                                 .child(
                                     svg()
                                         .path(assets::icon("x"))
                                         .size(px(12.))
-                                        .text_color(rgb(FAINT)),
+                                        .text_color(rgb(pal().faint)),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1815,9 +2717,9 @@ impl Shell {
             .h(px(34.))
             .flex_shrink_0()
             .flex()
-            .bg(rgb(CHROME))
+            .bg(rgb(pal().chrome))
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(pal().line))
             .children(tabs)
     }
 
@@ -1838,7 +2740,7 @@ impl Shell {
             .child(
                 div()
                     .text_2xl()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(pal().text))
                     .child(module.name.clone()),
             )
             .child(caption(format!(
@@ -1850,7 +2752,7 @@ impl Shell {
             Stage::Choose => div(),
             Stage::Inspecting => div()
                 .text_sm()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(pal().muted))
                 .child("Reading the image\u{2026}"),
             Stage::Running(what) => {
                 let step = self.step.clone();
@@ -1865,8 +2767,8 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .text_color(rgb(TEXT))
-                            .child(div().size(px(7.)).rounded_full().bg(rgb(ACCENT)))
+                            .text_color(rgb(pal().text))
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(pal().accent)))
                             .child(format!("{what}\u{2026}"))
                             .child(caption(format!("{elapsed}s"))),
                     )
@@ -1875,7 +2777,7 @@ impl Shell {
                             div()
                                 .pl(px(15.))
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal().muted))
                                 .child(step),
                         )
                     })
@@ -1895,12 +2797,24 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().text_sm().text_color(rgb(BAD)).child(err.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(pal().bad))
+                        .child(err.clone()),
+                )
                 .child(
                     div().flex().child(
                         Button::new("retry")
                             .small()
-                            .label("Try again, exports only")
+                            .label(
+                                // Only a PE has a with-PDB path to fall back from.
+                                if self.module.as_ref().is_some_and(|m| m.kind == Kind::Pe) {
+                                    "Try again, exports only"
+                                } else {
+                                    "Try again"
+                                },
+                            )
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.analyze(false, cx)),
                             ),
@@ -1916,30 +2830,30 @@ impl Shell {
                     .p_4()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(CHROME))
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().chrome))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(icon("download", ACCENT))
-                            .child(div().text_color(rgb(TEXT)).child("Public symbols are available")),
+                            .child(icon("download", pal().accent))
+                            .child(div().text_color(rgb(pal().text)).child("Public symbols are available")),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child("With the PDB, Windissect recovers internal names, types and vtables. Without it, exports only."),
                     )
                     .child(
                         div()
-                            .font_family(MONO)
+                            .font_family(mono())
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal().muted))
                             .child(format!("{}  {}", info.pdb_name.clone().unwrap_or_default(), info.key.clone().unwrap_or_default())),
                     )
-                    .child(div().font_family(MONO).text_xs().text_color(rgb(FAINT)).child(info.url.clone().unwrap_or_default()))
+                    .child(div().font_family(mono()).text_xs().text_color(rgb(pal().faint)).child(info.url.clone().unwrap_or_default()))
                     .child(
                         div()
                             .flex()
@@ -1960,18 +2874,48 @@ impl Shell {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.analyze(false, cx))),
                             ),
                     )
-                    .when(!fleet, |d| d.child(caption("PDB download needs the fleet driver from a Windissect checkout")))
+                    .when(!fleet, |d| d.child(caption("PDB download needs windissect-fleet beside this program (the installer and release archives ship it)")))
             }
             Stage::Ready(summary, _) => {
                 let b = &summary.binary;
+                let ir = &summary.info;
                 let facts = [
+                    ("File", b.file.clone().unwrap_or_default()),
+                    ("SHA-256", b.sha256.clone().unwrap_or_default()),
+                    ("Timestamp", b.timestamp.clone().unwrap_or_default()),
                     ("Machine", b.machine.clone().unwrap_or_default()),
+                    (
+                        "Image base",
+                        b.image_base.map(|v| format!("0x{v:X}")).unwrap_or_default(),
+                    ),
                     (
                         "Image size",
                         b.image_size.map(human_size).unwrap_or_default(),
                     ),
+                    (
+                        "Entry point",
+                        b.entry_point_rva
+                            .map(|v| format!("RVA 0x{v:X}"))
+                            .unwrap_or_default(),
+                    ),
                     ("PDB", b.pdb_name.clone().unwrap_or_else(|| "none".into())),
                     ("PDB GUID", b.pdb_guid.clone().unwrap_or_default()),
+                    (
+                        "PDB age",
+                        b.pdb_age.map(|a| a.to_string()).unwrap_or_default(),
+                    ),
+                    (
+                        "IR",
+                        [
+                            ir.schema.map(|s| format!("schema {s}")),
+                            ir.tool.clone(),
+                            ir.generated.clone(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" \u{b7} "),
+                    ),
                     (
                         "Imports",
                         if b.dependencies.is_empty() {
@@ -1981,48 +2925,50 @@ impl Shell {
                         },
                     ),
                 ];
-                let cards = summary
-                    .tables
-                    .iter()
-                    .enumerate()
-                    .map(|(i, table)| {
-                        div()
-                            .id(("overview", i))
-                            .w(px(168.))
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(CHROME))
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(rgb(ACCENT)))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
+                let cards =
+                    summary
+                        .tables
+                        .iter()
+                        .enumerate()
+                        .map(|(i, table)| {
+                            div()
+                                .id(("overview", i))
+                                .w(px(168.))
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(pal().line))
+                                .bg(rgb(pal().chrome))
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(rgb(pal().accent)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_tab(Tab::Section(i), cx)
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon(section_icon(table.title), MUTED))
-                                    .child(
-                                        div().text_sm().text_color(rgb(MUTED)).child(table.title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_family(MONO)
-                                    .text_color(rgb(TEXT))
-                                    .child(table.rows.len().to_string()),
-                            )
-                    })
-                    .collect::<Vec<_>>();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(section_icon(table.title), pal().muted))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(pal().muted))
+                                                .child(table.title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_family(mono())
+                                        .text_color(rgb(pal().text))
+                                        .child(table.rows.len().to_string()),
+                                )
+                        })
+                        .collect::<Vec<_>>();
                 div()
                     .flex()
                     .flex_col()
@@ -2041,16 +2987,16 @@ impl Shell {
                                             div()
                                                 .w(px(90.))
                                                 .flex_shrink_0()
-                                                .text_color(rgb(FAINT))
+                                                .text_color(rgb(pal().faint))
                                                 .child(k),
                                         )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .font_family(MONO)
+                                                .font_family(mono())
                                                 .text_xs()
-                                                .text_color(rgb(TEXT))
+                                                .text_color(rgb(pal().text))
                                                 .child(v),
                                         )
                                 }),
@@ -2080,20 +3026,20 @@ impl Shell {
             .rounded(px(8.))
             .border_1()
             .border_dashed()
-            .border_color(rgb(LINE))
-            .bg(rgb(CHROME))
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().chrome))
             .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style.border_color(rgb(ACCENT)).bg(rgb(RAISED))
+                style.border_color(rgb(pal().accent)).bg(rgb(pal().raised))
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open(path.clone(), cx);
                 }
             }))
-            .child(icon("upload", FAINT))
+            .child(icon("upload", pal().faint))
             .child(
                 div()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(pal().text))
                     .child("Drop a DLL, EXE, .winmd, Electron app or IR .json"),
             )
             .child(
@@ -2111,6 +3057,7 @@ impl Shell {
             .on_click(
                 cx.listener(|this, checked: &bool, _, cx| this.set_list_system(*checked, cx)),
             );
+        let winter = self.winter_enabled();
         let brand = div()
             .flex()
             .items_center()
@@ -2119,17 +3066,29 @@ impl Shell {
                 svg()
                     .path(assets::icon("windissect-mark"))
                     .size(px(40.))
-                    .text_color(rgb(MARK)),
+                    .text_color(rgb(pal().mark)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_xl().text_color(rgb(TEXT)).child("Windissect"))
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(rgb(pal().text))
+                            .child("Windissect"),
+                    )
                     .child(caption(
                         "Take Windows apart: symbols, types, vtables, proofs.",
                     )),
-            );
+            )
+            .when(winter, |d| {
+                d.child(div().flex_1()).child(
+                    img(assets::elytra_winter())
+                        .size(px(72.))
+                        .object_fit(ObjectFit::Contain),
+                )
+            });
         let mut body = div()
             .flex()
             .flex_col()
@@ -2201,17 +3160,17 @@ impl Shell {
                                                 .items_center()
                                                 .gap_3()
                                                 .rounded(px(4.))
-                                                .hover(|s| s.bg(rgb(HOVER)))
+                                                .hover(|s| s.bg(rgb(pal().hover)))
                                                 .cursor_pointer()
-                                                .child(icon("file-code", FAINT))
+                                                .child(icon("file-code", pal().faint))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .font_family(MONO)
+                                                        .font_family(mono())
                                                         .text_xs()
-                                                        .text_color(rgb(TEXT))
+                                                        .text_color(rgb(pal().text))
                                                         .child(entry.name),
                                                 )
                                                 .child(
@@ -2219,7 +3178,7 @@ impl Shell {
                                                         .w(px(80.))
                                                         .flex_shrink_0()
                                                         .text_xs()
-                                                        .text_color(rgb(FAINT))
+                                                        .text_color(rgb(pal().faint))
                                                         .child(human_size(entry.size)),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2267,13 +3226,13 @@ impl Shell {
                 .px_2()
                 .py_0p5()
                 .rounded(px(4.))
-                .bg(rgb(RAISED))
+                .bg(rgb(pal().raised))
                 .child(div().size(px(6.)).rounded_full().bg(rgb(tone_color(tone))))
                 .child(
                     div()
-                        .font_family(MONO)
+                        .font_family(mono())
                         .text_xs()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(pal().text))
                         .child(n.to_string()),
                 )
                 .child(caption(label))
@@ -2291,8 +3250,13 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(section_icon(table.title), ACCENT))
-                    .child(div().text_base().text_color(rgb(TEXT)).child(table.title))
+                    .child(icon(section_icon(table.title), pal().accent))
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(rgb(pal().text))
+                            .child(table.title),
+                    )
                     .child(div().flex_1())
                     .when(tally[0] > 0, |d| {
                         d.child(chip(Tone::Good, "verified", tally[0]))
@@ -2301,7 +3265,7 @@ impl Shell {
                         d.child(chip(Tone::Neutral, "likely", tally[1]))
                     })
                     .when(tally[2] > 0, |d| {
-                        d.child(chip(Tone::Weak, "weak", tally[2]))
+                        d.child(chip(Tone::Weak, "tentative", tally[2]))
                     })
                     .when(tally[3] > 0, |d| {
                         d.child(chip(Tone::Bad, "conflicting", tally[3]))
@@ -2328,16 +3292,16 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .bg(rgb(CHROME))
+            .bg(rgb(pal().chrome))
             .border_y_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(pal().line))
             .child(div().w(px(6.)).flex_shrink_0())
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(pal().faint))
                     .child("NAME"),
             );
         for (h, w) in headers.iter().zip(widths) {
@@ -2347,7 +3311,7 @@ impl Shell {
                         .flex_shrink_0()
                         .w(px(w))
                         .text_xs()
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal().faint))
                         .child(h.to_uppercase()),
                 );
             }
@@ -2359,7 +3323,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgb(FAINT))
+                .text_color(rgb(pal().faint))
                 .child(empty)
                 .into_any_element()
         } else {
@@ -2390,8 +3354,8 @@ impl Shell {
                                 .items_center()
                                 .gap_3()
                                 .cursor_pointer()
-                                .when(selected, |d| d.bg(rgb(SELECT)))
-                                .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                                .when(selected, |d| d.bg(rgb(pal().select)))
+                                .when(!selected, |d| d.hover(|s| s.bg(rgb(pal().hover))))
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -2404,12 +3368,12 @@ impl Shell {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(MONO)
+                                        .font_family(mono())
                                         .text_xs()
                                         .text_color(rgb(if item.tone == Tone::Weak {
-                                            MUTED
+                                            pal().muted
                                         } else {
-                                            TEXT
+                                            pal().text
                                         }))
                                         .child(item.name.clone()),
                                 );
@@ -2420,9 +3384,13 @@ impl Shell {
                                             .flex_shrink_0()
                                             .w(px(*w))
                                             .truncate()
-                                            .font_family(MONO)
+                                            .font_family(mono())
                                             .text_xs()
-                                            .text_color(rgb(if i == 2 { FAINT } else { MUTED }))
+                                            .text_color(rgb(if i == 2 {
+                                                pal().faint
+                                            } else {
+                                                pal().muted
+                                            }))
                                             .child(item.cols[i].clone()),
                                     );
                                 }
@@ -2473,10 +3441,12 @@ impl Shell {
                 .px_8()
                 .py_6()
                 .child(
-                    div()
-                        .max_w(px(860.))
-                        .text_sm()
-                        .child(TextView::markdown(("doc-text", doc), text)),
+                    div().max_w(px(860.)).text_sm().child(
+                        TextView::markdown(("doc-text", doc), text)
+                            // Mermaid flowcharts drawn, not shown as code.
+                            .markdown_block_parser(crate::mermaid::parse_block)
+                            .markdown_block_renderer("mermaid", crate::mermaid::render_block),
+                    ),
                 ),
         )
     }
@@ -2494,13 +3464,13 @@ impl Shell {
             div()
                 .id("close-inspector")
                 .rounded(px(3.))
-                .hover(|s| s.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(pal().hover)))
                 .cursor_pointer()
                 .child(
                     svg()
                         .path(assets::icon("x"))
                         .size(px(13.))
-                        .text_color(rgb(FAINT)),
+                        .text_color(rgb(pal().faint)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.inspector_open = false;
@@ -2515,7 +3485,7 @@ impl Shell {
                 .justify_center()
                 .px_4()
                 .text_sm()
-                .text_color(rgb(FAINT))
+                .text_color(rgb(pal().faint))
                 .child("Select a row to inspect it")
                 .into_any_element(),
             Some(item) => {
@@ -2527,12 +3497,12 @@ impl Shell {
                         .p_0p5()
                         .rounded(px(3.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
+                        .hover(|s| s.bg(rgb(pal().hover)))
                         .child(
                             svg()
                                 .path(assets::icon("copy"))
                                 .size(px(12.))
-                                .text_color(rgb(FAINT)),
+                                .text_color(rgb(pal().faint)),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -2556,7 +3526,7 @@ impl Shell {
                                     .py_0p5()
                                     .rounded(px(3.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .hover(|s| s.bg(rgb(pal().hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.copy(value_copy.clone(), cx)
                                     }))
@@ -2565,16 +3535,16 @@ impl Shell {
                                             .w(px(92.))
                                             .flex_shrink_0()
                                             .text_xs()
-                                            .text_color(rgb(FAINT))
+                                            .text_color(rgb(pal().faint))
                                             .child(key.clone()),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .font_family(MONO)
+                                            .font_family(mono())
                                             .text_xs()
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(pal().text))
                                             .child(value.clone()),
                                     )
                                     .child(
@@ -2585,7 +3555,7 @@ impl Shell {
                                                 svg()
                                                     .path(assets::icon("copy"))
                                                     .size(px(12.))
-                                                    .text_color(rgb(FAINT)),
+                                                    .text_color(rgb(pal().faint)),
                                             ),
                                     ),
                             );
@@ -2620,9 +3590,9 @@ impl Shell {
                                                         .px_1()
                                                         .rounded(px(3.))
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(rgb(HOVER)))
+                                                        .hover(|s| s.bg(rgb(pal().hover)))
                                                         .text_xs()
-                                                        .text_color(rgb(ACCENT))
+                                                        .text_color(rgb(pal().accent))
                                                         .child(if open {
                                                             "show less".to_string()
                                                         } else if lines.len() > 1 {
@@ -2661,10 +3631,10 @@ impl Shell {
                                         div()
                                             .p_2()
                                             .rounded(px(4.))
-                                            .bg(rgb(EDITOR))
-                                            .font_family(MONO)
+                                            .bg(rgb(pal().editor))
+                                            .font_family(mono())
                                             .text_xs()
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(pal().text))
                                             .children(shown.into_iter().map(|l| {
                                                 if open {
                                                     div().child(l)
@@ -2698,10 +3668,10 @@ impl Shell {
                                         div()
                                             .p_2()
                                             .rounded(px(4.))
-                                            .bg(rgb(EDITOR))
-                                            .font_family(MONO)
+                                            .bg(rgb(pal().editor))
+                                            .font_family(mono())
                                             .text_xs()
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(pal().text))
                                             .children(
                                                 value.lines().map(|l| div().child(l.to_string())),
                                             ),
@@ -2722,13 +3692,13 @@ impl Shell {
                                 .px_2()
                                 .py_1()
                                 .border_b_1()
-                                .border_color(rgb(LINE))
+                                .border_color(rgb(pal().line))
                                 .children(headers.iter().enumerate().map(|(i, h)| {
                                     div()
                                         .when(i + 1 == columns, |d| d.flex_1().min_w_0())
                                         .when(i + 1 != columns, |d| d.w(px(58.)).flex_shrink_0())
                                         .text_xs()
-                                        .text_color(rgb(FAINT))
+                                        .text_color(rgb(pal().faint))
                                         .child(h.to_uppercase())
                                 }));
                             let mut body_rows = Vec::new();
@@ -2746,8 +3716,8 @@ impl Shell {
                                     .py_1()
                                     .rounded(px(3.))
                                     .cursor_pointer()
-                                    .when(open, |d| d.bg(rgb(SELECT)))
-                                    .when(!open, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                                    .when(open, |d| d.bg(rgb(pal().select)))
+                                    .when(!open, |d| d.hover(|s| s.bg(rgb(pal().hover))))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.expanded.remove(&(block, r)) {
                                             this.expanded.insert((block, r));
@@ -2768,12 +3738,12 @@ impl Shell {
                                                         d.w(px(58.)).flex_shrink_0()
                                                     })
                                                     .when(!open, |d| d.truncate())
-                                                    .font_family(MONO)
+                                                    .font_family(mono())
                                                     .text_xs()
                                                     .text_color(rgb(if i == 0 {
-                                                        ACCENT
+                                                        pal().accent
                                                     } else {
-                                                        TEXT
+                                                        pal().text
                                                     }))
                                                     .child(cell.clone())
                                             }))
@@ -2792,9 +3762,9 @@ impl Shell {
                                         row.child(
                                             div()
                                                 .pt_1()
-                                                .font_family(MONO)
+                                                .font_family(mono())
                                                 .text_xs()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(rgb(pal().muted))
                                                 .children(
                                                     note.lines()
                                                         .map(|l| div().child(l.to_string())),
@@ -2805,9 +3775,9 @@ impl Shell {
                                         row.child(
                                             div()
                                                 .truncate()
-                                                .font_family(MONO)
+                                                .font_family(mono())
                                                 .text_xs()
-                                                .text_color(rgb(FAINT))
+                                                .text_color(rgb(pal().faint))
                                                 .child(first),
                                         )
                                     };
@@ -2830,8 +3800,8 @@ impl Shell {
                                             .flex_col()
                                             .rounded(px(4.))
                                             .border_1()
-                                            .border_color(rgb(LINE))
-                                            .bg(rgb(EDITOR))
+                                            .border_color(rgb(pal().line))
+                                            .bg(rgb(pal().editor))
                                             .child(head)
                                             .children(body_rows),
                                     ),
@@ -2873,17 +3843,17 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .font_family(MONO)
+                                    .font_family(mono())
                                     .text_base()
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal().text))
                                     .child(heading),
                             )
                             .when_some(subtitle, |d, sub| {
                                 d.child(
                                     div()
-                                        .font_family(MONO)
+                                        .font_family(mono())
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(pal().muted))
                                         .child(sub),
                                 )
                             }),
@@ -2899,9 +3869,9 @@ impl Shell {
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(rgb(CHROME))
+                .bg(rgb(pal().chrome))
                 .border_l_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(pal().line))
                 .child(header)
                 .child(body),
         )
@@ -2915,29 +3885,29 @@ impl Shell {
             div()
                 .id("close-output")
                 .rounded(px(3.))
-                .hover(|s| s.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(pal().hover)))
                 .cursor_pointer()
                 .child(
                     svg()
                         .path(assets::icon("x"))
                         .size(px(13.))
-                        .text_color(rgb(FAINT)),
+                        .text_color(rgb(pal().faint)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.panel_open = false;
                     cx.notify();
                 })),
         );
-        let lines = self.log.iter().cloned().collect::<Vec<_>>();
+        let lines = self.log.to_vec();
         Some(
             div()
                 .h(px(180.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .bg(rgb(EDITOR))
+                .bg(rgb(pal().editor))
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(pal().line))
                 .child(header)
                 .child(
                     div()
@@ -2948,20 +3918,20 @@ impl Shell {
                         .track_scroll(&self.log_scroll)
                         .px_3()
                         .pb_2()
-                        .font_family(MONO)
+                        .font_family(mono())
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(pal().muted))
                         .children(lines.into_iter().map(|l| {
                             let color = if l.starts_with('$') || l.starts_with('\u{25b8}') {
-                                ACCENT
+                                pal().accent
                             } else if l.contains('\u{2713}') || l.contains("[\u{221a}]") {
-                                GOOD
+                                pal().good
                             } else if l.contains('\u{2717}')
                                 || l.to_ascii_lowercase().contains("error")
                             {
-                                BAD
+                                pal().bad
                             } else {
-                                MUTED
+                                pal().muted
                             };
                             div().text_color(rgb(color)).child(l)
                         })),
@@ -2971,13 +3941,13 @@ impl Shell {
 
     fn render_status_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let (text, color) = if self.busy {
-            ("working", ACCENT)
+            ("working", pal().accent)
         } else if matches!(self.stage, Stage::Ready(..)) {
-            ("ready", GOOD)
+            ("ready", pal().good)
         } else if matches!(self.stage, Stage::Failed(_)) {
-            ("failed", BAD)
+            ("failed", pal().bad)
         } else {
-            ("idle", FAINT)
+            ("idle", pal().faint)
         };
         let module = self
             .module
@@ -2998,13 +3968,13 @@ impl Shell {
                     .id(id)
                     .px_1()
                     .rounded(px(3.))
-                    .hover(|s| s.bg(rgb(HOVER)))
+                    .hover(|s| s.bg(rgb(pal().hover)))
                     .cursor_pointer()
                     .child(
                         svg()
                             .path(assets::icon(glyph))
                             .size(px(13.))
-                            .text_color(rgb(if on { TEXT } else { FAINT })),
+                            .text_color(rgb(if on { pal().text } else { pal().faint })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if which == 0 {
@@ -3022,11 +3992,11 @@ impl Shell {
             .flex()
             .items_center()
             .gap_4()
-            .bg(rgb(CHROME))
+            .bg(rgb(pal().chrome))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(pal().line))
             .text_xs()
-            .text_color(rgb(MUTED))
+            .text_color(rgb(pal().muted))
             .child(
                 div()
                     .flex()
@@ -3041,12 +4011,12 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_color(rgb(GOOD))
+                        .text_color(rgb(pal().good))
                         .child(
                             svg()
                                 .path(assets::icon("check"))
                                 .size(px(12.))
-                                .text_color(rgb(GOOD)),
+                                .text_color(rgb(pal().good)),
                         )
                         .child(flash),
                 )
@@ -3057,16 +4027,16 @@ impl Shell {
                     .clone()
                     .unwrap_or_else(|| "Working\u{2026}".into());
                 let elapsed = self.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                d.child(div().text_color(rgb(TEXT)).child(step))
-                    .child(div().font_family(MONO).child(format!("{elapsed}s")))
+                d.child(div().text_color(rgb(pal().text)).child(step))
+                    .child(div().font_family(mono()).child(format!("{elapsed}s")))
                     .child(
                         div()
                             .id("status-cancel")
                             .px_1()
                             .rounded(px(3.))
                             .cursor_pointer()
-                            .text_color(rgb(BAD))
-                            .hover(|s| s.bg(rgb(HOVER)))
+                            .text_color(rgb(pal().bad))
+                            .hover(|s| s.bg(rgb(pal().hover)))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
                     )
@@ -3083,12 +4053,12 @@ impl Shell {
                         div()
                             .px_1()
                             .rounded(px(3.))
-                            .bg(rgb(RAISED))
-                            .font_family(MONO)
-                            .text_color(rgb(MUTED))
+                            .bg(rgb(pal().raised))
+                            .font_family(mono())
+                            .text_color(rgb(pal().muted))
                             .child("Ctrl+P"),
                     )
-                    .child(div().text_color(rgb(FAINT)).child(
+                    .child(div().text_color(rgb(pal().faint)).child(
                         if matches!(self.stage, Stage::Ready(..)) {
                             "go to"
                         } else {
@@ -3148,27 +4118,27 @@ impl Shell {
                         .gap_2()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .when(active, |d| d.bg(rgb(SELECT)))
-                        .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                        .when(active, |d| d.bg(rgb(pal().select)))
+                        .when(!active, |d| d.hover(|s| s.bg(rgb(pal().hover))))
                         .child(icon(
                             section_icon(title),
-                            if active { ACCENT } else { FAINT },
+                            if active { pal().accent } else { pal().faint },
                         ))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(MONO)
+                                .font_family(mono())
                                 .text_xs()
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(pal().text))
                                 .child(item.name.clone()),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .text_color(rgb(FAINT))
+                                .text_color(rgb(pal().faint))
                                 .child(title),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3217,8 +4187,8 @@ impl Shell {
                     .p_2()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(CHROME))
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().chrome))
                     .shadow_lg()
                     .occlude()
                     // Keys reach the palette before the text box: Up/Down/Enter/Esc are ours.
@@ -3250,7 +4220,13 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The configured text size scales the whole layout (settings.json "font_size").
+        window.set_rem_size(px(crate::theme::rem()));
+        // A `settings` command ran on the All commands page: show what it changed.
+        if std::mem::take(&mut self.prefs_stale) {
+            self.revert_prefs(window, cx);
+        }
         // Every state change re-renders, so this is where presence follows it.
         self.sync_presence();
         let activity = self.render_activity_bar(cx);
@@ -3260,6 +4236,8 @@ impl Render for Shell {
             Tab::Start => self.render_start(cx),
             Tab::Section(s) => self.render_section(s, cx),
             Tab::Doc(d) => self.render_doc(d),
+            Tab::Settings => self.render_settings(cx),
+            Tab::Commands => self.render_commands(window, cx),
         };
         let inspector = self.render_inspector(cx);
         let output = self.render_output(cx);
@@ -3269,20 +4247,21 @@ impl Render for Shell {
             .key_context("Windissect")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &GoTo, window, cx| this.open_goto(window, cx)))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(EDITOR))
-            .text_color(rgb(TEXT))
+            .bg(rgb(pal().editor))
+            .text_color(rgb(pal().text))
             .text_sm()
             // Linux windows are client decorated (see main.rs), so the title
             // and the minimize, maximize and close buttons are drawn here.
             .when(cfg!(target_os = "linux"), |d| {
                 d.child(
                     gpui_kit::component::TitleBar::new()
-                        .bg(rgb(CHROME))
-                        .border_color(rgb(LINE))
-                        .child(div().text_color(rgb(MUTED)).child("Windissect")),
+                        .bg(rgb(pal().chrome))
+                        .border_color(rgb(pal().line))
+                        .child(div().text_color(rgb(pal().muted)).child("Windissect")),
                 )
             })
             .child(
@@ -3300,12 +4279,19 @@ impl Render for Shell {
                             .flex_col()
                             .relative()
                             .child(tabs)
-                            .child(div().flex_1().min_h_0().bg(rgb(EDITOR)).child(content))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .bg(rgb(pal().editor))
+                                    .child(content),
+                            )
                             .children(output)
                             .children(goto),
                     )
                     .children(inspector),
             )
             .child(status)
+            .when(self.winter_enabled(), |d| d.child(self.snow.render()))
     }
 }

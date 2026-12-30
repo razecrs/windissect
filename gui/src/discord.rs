@@ -48,7 +48,8 @@ const MAX_FRAME: usize = 1 << 20;
 
 /// `%APPDATA%\Windissect\settings.json`. Unknown keys are kept on save.
 pub struct Settings {
-    pub client_id: Option<String>,
+    /// The environment's, else settings.json's, else the built-in ID: always one.
+    pub client_id: String,
     pub presence: bool,
     pub show_names: bool,
     /// True when the ID came from the environment (it is then not saved).
@@ -83,15 +84,17 @@ impl Settings {
             from_env: env_id.is_some(),
             client_id: env_id
                 .or(file_id)
-                .or_else(|| Some(DEFAULT_CLIENT_ID.to_string())),
+                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
             presence: file
                 .get("discord_presence")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            // Off unless chosen: the module and class names being analyzed are private
+            // work, and presence shows them to everyone who can see the profile.
             show_names: file
                 .get("discord_show_names")
                 .and_then(Value::as_bool)
-                .unwrap_or(true),
+                .unwrap_or(false),
         }
     }
 
@@ -104,12 +107,8 @@ impl Settings {
             map.insert("discord_presence".into(), json!(self.presence));
             map.insert("discord_show_names".into(), json!(self.show_names));
             // The built-in ID is the default, not a choice: never written out.
-            if let Some(id) = self
-                .client_id
-                .as_ref()
-                .filter(|id| !self.from_env && id.as_str() != DEFAULT_CLIENT_ID)
-            {
-                map.insert("discord_client_id".into(), json!(id));
+            if !self.from_env && self.client_id != DEFAULT_CLIENT_ID {
+                map.insert("discord_client_id".into(), json!(self.client_id));
             }
         }
         if let Some(dir) = path.parent() {
@@ -118,19 +117,6 @@ impl Settings {
         if let Ok(text) = serde_json::to_string_pretty(&file) {
             let _ = std::fs::write(path, text);
         }
-    }
-
-    pub fn path_display() -> String {
-        settings_path().map_or_else(
-            || {
-                if cfg!(windows) {
-                    r"%APPDATA%\Windissect\settings.json".into()
-                } else {
-                    "~/.config/Windissect/settings.json".into()
-                }
-            },
-            |p| p.display().to_string(),
-        )
     }
 }
 
@@ -193,9 +179,18 @@ fn activity_json(activity: &Activity) -> Value {
 
 fn write_frame(mut pipe: impl Write, opcode: u32, payload: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(payload)?;
+    let len = u32::try_from(body.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Discord IPC payload exceeds u32 length ({} bytes)",
+                body.len()
+            ),
+        )
+    })?;
     let mut frame = Vec::with_capacity(8 + body.len());
     frame.extend_from_slice(&opcode.to_le_bytes());
-    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&len.to_le_bytes());
     frame.extend_from_slice(&body);
     pipe.write_all(&frame)?;
     pipe.flush()
