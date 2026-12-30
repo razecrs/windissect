@@ -4,6 +4,62 @@ What each release was verified against before it shipped, newest first. The
 user-facing notes are on the
 [releases page](https://github.com/razecrs/windissect/releases).
 
+## v1.5.0
+
+Tagged commit `fdacd123`. Relicenses Windissect under MIT (keeping the logo and
+Elytra reserved), adds in-place `update` and `rollback`, shares one settings
+file and CLI command schema across the CLI, TUI, GUI and fleet, adds desktop
+themes, native Mermaid flowcharts, full IR views, Winter Elytra with falling
+snow (toggleable via `winter`), Windows system call proofs, no-PDB PE-native
+RTTI vftables, layout-independent body and nameless shape hashing, call-through
+import recording, disk-spilled instruction extraction (`--stream`), a corpus
+coverage scorecard, and ReWindows release-line history feeds.
+
+### Verified release gates
+
+- CI on the tagged commit (`fdacd123`), Linux job: `cargo build`,
+  `cargo fmt --check`, `cargo test` (164 passed),
+  `cargo clippy --all-targets --all-features` with
+  `-D warnings -W clippy::pedantic -W clippy::nursery`, `go test ./...`,
+  `go vet ./...`
+- CI on the tagged commit, Windows job: AMSI analyze and verify demo, and the
+  generated C, C++ and Rust outputs compile
+- Discord bot CI on the tagged commit: `gofmt`, `go mod verify`, `go test ./...`,
+  `go vet ./...`, and `govulncheck ./...` (Go 1.27.5)
+- Desktop GUI & TUI: `cargo test -p windissect-gui` (28 passed),
+  `cargo clippy -p windissect-gui --all-targets -- -D warnings`, TUI
+  `npm run typecheck`, `npm run build`, and `npm test` (27 passed, including
+  `windissect commands --json` parity against the release binary)
+- Instruction stream spilling (`dui70.dll`, 116.75 MiB IR): byte-identical
+  SHA-256 across `--stream ram` (1.43s), `--stream disk` (1.57s),
+  `--stream hybrid` (1.58s), and `--pgressive --stream disk` (3.07s), with zero
+  leftover temporary files
+- Windows zip (`Windissect-v1.5.0-windows-x64.zip`): unpacked outside the
+  checkout, `SHA256SUMS.txt` (17 files) verified, `windissect --version`
+  reports `1.5.0`, `settings schema` includes `winter` (default `true`),
+  `commands --json` lists all 35 commands with `update`/`rollback` version
+  arguments, `windissect-fleet --help` passes, bundled `windissect-tui.exe` and
+  bare `windissect.exe` launch cleanly, and `amsi.dll` extracts and verifies
+  14/14
+- Windows installer (`Windissect-v1.5.0-setup-x64.exe`): silent per-user
+  install verified (`windissect 1.5.0`, GUI, TUI, fleet and docs present) and
+  silent uninstall leaves zero leftover files
+- Linux tarball (`Windissect-v1.5.0-linux-x64.tar.gz`, built on Ubuntu 22.04):
+  tarball and internal `SHA256SUMS.txt` (19 files including bundled docs)
+  verify, `./install.sh` installs per user in WSL Ubuntu, `windissect --version`
+  reports `1.5.0`, `settings schema` (`winter`), `commands --json`,
+  `windissect-fleet --help` and bare `windissect` -> bundled `windissect-tui`
+  pass, `amsi.dll` extracts and verifies 14/14 (matching Windows IR byte-for-byte),
+  and `./install.sh --uninstall` removes cleanly
+
+### Checksums (SHA-256)
+
+```
+caa9baa9e8c2560bdff89cc707f684a08fb59d791589ea5062dbfc30f3a58349  Windissect-v1.5.0-setup-x64.exe
+2896a23389e27a238fe3fc1c0f4129d3893e30469bdeb1923def4f087ba8649d  Windissect-v1.5.0-windows-x64.zip
+d328069e0b2bcd5c40c1da4f61510d0d4319db1fe4dabc905b6bae6afd0d989a  Windissect-v1.5.0-linux-x64.tar.gz
+```
+
 ## v1.0.1
 
 Tagged commit `63a934bf`. Fixes the two bugs reported after launch (a matching
