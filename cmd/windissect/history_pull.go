@@ -126,9 +126,22 @@ func winbindexIdentities(module string) ([]buildIdentity, error) {
 	return nil, fmt.Errorf("no winbindex data for %s: %v", module, lastErr)
 }
 
-// downloadBinary fetches a PE from the symbol server by its identity key.
+// downloadBinary fetches a PE by its identity key from each symbol server in turn
+// (symbolServers), keeping the first that serves one.
 func downloadBinary(name, key, outPath string) error {
-	url := fmt.Sprintf("%s/%s/%s/%s", strings.TrimRight(symbolServer, "/"), name, key, name)
+	var errs []string
+	for _, server := range symbolServers {
+		err := downloadBinaryFrom(server, name, key, outPath)
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", server, err))
+	}
+	return fmt.Errorf("%s", strings.Join(errs, "; "))
+}
+
+func downloadBinaryFrom(server, name, key, outPath string) error {
+	url := fmt.Sprintf("%s/%s/%s/%s", strings.TrimRight(server, "/"), name, key, name)
 	client := &http.Client{Timeout: 10 * time.Minute}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {

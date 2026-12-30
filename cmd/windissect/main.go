@@ -23,7 +23,6 @@ import (
 	"time"
 )
 
-var symbolServer = "https://msdl.microsoft.com/download/symbols"
 var pdbMagic = []byte("Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00")
 
 // builtinTargets is the built-in Windows UI corpus used when no --manifest is
@@ -194,12 +193,23 @@ func validatePDB(name string) error {
 	return nil
 }
 
+// downloadPDB fetches a PDB by name and GUID+age from each symbol server in turn
+// (symbolServers), keeping the first that serves a valid PDB.
 func downloadPDB(pdbName, correctedGuid string, outPath string) bool {
 	if correctedGuid == "" {
 		fmt.Println("[!] Invalid GUID+age")
 		return false
 	}
-	u := fmt.Sprintf("%s/%s/%s/%s", strings.TrimRight(symbolServer, "/"), url.PathEscape(pdbName), url.PathEscape(correctedGuid), url.PathEscape(pdbName))
+	for _, server := range symbolServers {
+		if downloadPDBFrom(server, pdbName, correctedGuid, outPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func downloadPDBFrom(server, pdbName, correctedGuid, outPath string) bool {
+	u := fmt.Sprintf("%s/%s/%s/%s", strings.TrimRight(server, "/"), url.PathEscape(pdbName), url.PathEscape(correctedGuid), url.PathEscape(pdbName))
 	fmt.Printf("[+] Fetching PDB from %s...\n", u)
 
 	client := &http.Client{Timeout: 10 * time.Minute}
@@ -250,7 +260,7 @@ func downloadPDB(pdbName, correctedGuid string, outPath string) bool {
 		return false
 	}
 
-	fmt.Printf("[+] Downloaded %s (%d bytes)\n", outPath, n)
+	fmt.Printf("[+] Downloaded %s (%d bytes) from %s\n", outPath, n, server)
 	return true
 }
 
@@ -278,7 +288,7 @@ func findExtractor(baseDir, self string) string {
 		return err == nil && !info.IsDir() && !sameFile(p, self)
 	}
 	release := filepath.Join(baseDir, "target", "release")
-	for _, n := range []string{"windissect-core", "windissect-rs", "windissect", "dui70"} {
+	for _, n := range []string{"windissect-core", "windissect-rs", "windissect"} {
 		if p := filepath.Join(release, executableName(n)); isFile(p) {
 			return p
 		}
@@ -679,14 +689,14 @@ func processDLL(dllPath, outputID, probeDir, irDir, exePath string, shallow bool
 	// IR is still a real result, and one host-only module that refuses to be
 	// probed should not discard the other eighty-seven.
 	semanticPath := ""
-	if !shallow && pdbPath != "" {
+	if !shallow {
 		semanticOut := filepath.Join(filepath.Dir(irDir), "semantic", stem)
 		refineOut := filepath.Join(filepath.Dir(irDir), "refinement", stem+".json")
 		_ = os.MkdirAll(filepath.Dir(refineOut), 0o755)
 		semantic := exec.Command(exePath, "refine", "--semantic",
 			"--ir", irOut,
 			"--binary", dllPath,
-			"--pdb", pdbPath,
+			"--out-ir", irOut,
 			"--semantic-out", semanticOut,
 			"--out", refineOut)
 		semantic.Dir = work
@@ -1118,7 +1128,12 @@ func writeCorpusReport(root string, index corpusIndex) error {
 // entry without erasing the fact that the rest of a new corpus is pending.
 func seedCorpusCoverage(root, extractorPath string, targets []targetSpec) error {
 	existing := make(map[string]bool)
-	for _, result := range readCorpusIndex(root).Targets {
+	previousIndex := readCorpusIndex(root)
+	extractorHash, hashErr := fileSHA256(extractorPath)
+	for _, result := range previousIndex.Targets {
+		if hashErr != nil || previousIndex.ExtractorHash != extractorHash {
+			continue
+		}
 		existing[corpusKey(result.ID)] = true
 	}
 	updates := make([]corpusResult, 0, len(targets))
@@ -1374,6 +1389,11 @@ Options:
                     (default: the repository root)
   --manifest FILE   JSON target list, see docs/fleet.md
   --only IDS        comma-separated target ids from the list to process
+  --symbol-server URL
+                    a symbol server to fetch PDBs and historical binaries from;
+                    repeatable, tried in order before WINDISSECT_SYMBOL_SERVERS,
+                    _NT_SYMBOL_PATH's srv* entries, settings.json's symbol_servers
+                    (see windissect settings) and finally Microsoft's
 
 Exit status is 1 if a required target is missing or fails.
 `
@@ -1414,6 +1434,21 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	var serverFlags []string
+	for {
+		var server string
+		args, server, err = takeOption(args, "--symbol-server")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if server == "" {
+			break
+		}
+		serverFlags = append(serverFlags, server)
+	}
+	symbolServers = resolveSymbolServers(serverFlags)
+	fmt.Printf("[*] Symbol servers: %s\n", strings.Join(symbolServers, ", "))
 	// Full pipeline by default. Shallow extraction produces a corpus that
 	// looks finished and cannot answer a single structural question, so it is
 	// opt-in rather than the thing you get by forgetting a flag.
@@ -1475,12 +1510,6 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if cmd == "pull" || cmd == "all" {
-		if err := seedCorpusCoverage(root, extractorPath, targets); err != nil {
-			fmt.Fprintf(os.Stderr, "[!] seed corpus coverage: %v\n", err)
-			os.Exit(1)
-		}
-	}
 	if onlyOption != "" {
 		// Matched case-insensitively: every other name on Windows is, and a
 		// silent "unknown target" on a capitalisation difference is a poor
@@ -1519,6 +1548,14 @@ func main() {
 				File:     file,
 				Required: true,
 			})
+		}
+	}
+	// Seeded after --only and file arguments narrowed the list: seeding first wrote every
+	// built-in target as pending into compat-index.json even for a one-file pull (the GUI's).
+	if cmd == "pull" || cmd == "all" {
+		if err := seedCorpusCoverage(root, extractorPath, targets); err != nil {
+			fmt.Fprintf(os.Stderr, "[!] seed corpus coverage: %v\n", err)
+			os.Exit(1)
 		}
 	}
 
