@@ -39,3 +39,30 @@
 
 # Fleet driver build output (go build); ship it in releases, not the repo
 /windissect.exe
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local benchmark, scratch, and reference directories
+/benchmark/
+/dwmcore-fresh/
+/pgressive/
+/references/
+/windissect-work/
+/recon/
+
+# Ad-hoc decompiler / IDA artifacts at repo root
+/pseudocode.*
+*.i64
+*.ida.log
+
+# Root fleet / diff outputs (when run without --root)
+/changes.json
+/changes.md
+/compat-index.json
+/compat-report.md
+
+# Editor / API tool scratch
+/.postman/
+/postman/
