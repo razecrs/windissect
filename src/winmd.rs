@@ -258,6 +258,7 @@ fn method_symbols(ty: &TypeDef<'_>, namespace: &str, name: &str, base: Option<u3
                 is_code: false,
                 forwarder: None,
                 body_hash: String::new(),
+                shape_hash: String::new(),
                 exported: true,
                 library: false,
                 kind: Kind::Method,
@@ -381,6 +382,7 @@ pub fn winmd_command(path: &Path, out: &Path) -> Result<()> {
         schema: SCHEMA_VERSION,
         generated: crate::date_today(),
         tool: "rust: windows-metadata (ECMA-335)".into(),
+        analysis: crate::model::ANALYSIS_REVISION,
         binary: BinaryInfo {
             file: path
                 .file_name()
@@ -726,7 +728,7 @@ mod tests {
         winmd_command(&winmd_path, &out_path).unwrap();
 
         let db: Database = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
-        assert!(crate::verify::run_profile(&db, None));
+        assert!(crate::verify::run(&db));
         assert_eq!(db.classes.len(), 4);
         assert_eq!(db.type_recovery["iids"], 3);
 

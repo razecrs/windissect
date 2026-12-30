@@ -2,11 +2,19 @@
 
 use crate::diff::atomic_write;
 use crate::model::Database;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::fmt::Write;
 use std::path::Path;
 
 pub fn emit(db: &Database, out: &Path) -> Result<()> {
+    // A compact IR lists functions without their instructions; assembly from it would be
+    // headers over empty bodies.
+    if db.functions.iter().all(|f| f.instructions.is_empty()) {
+        bail!(
+            "this IR has no decoded instructions; extract with --retain-instructions (or \
+             pgressive) to emit assembly"
+        );
+    }
     let mut text = String::new();
     writeln!(text, "; Windissect canonical disassembly. DO NOT EDIT")?;
     writeln!(text, "; binary: {}", db.binary.file)?;

@@ -4,6 +4,7 @@ use crate::diff::{self, DiffSummary};
 use crate::model::Database;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,19 +118,16 @@ pub fn record(db: &Database, root: &Path, source_ir: Option<&Path>) -> Result<Re
     })
 }
 
-fn archive_ir(db: &Database, source_ir: Option<&Path>, destination: &Path) -> Result<()> {
-    if let Some(source) = source_ir {
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if destination.exists() {
-            std::fs::remove_file(destination)?;
-        }
-        if std::fs::hard_link(source, destination).is_ok() {
-            return Ok(());
-        }
+fn archive_ir(db: &Database, _source_ir: Option<&Path>, destination: &Path) -> Result<()> {
+    let bytes = serde_json::to_vec(db)?;
+    if destination.exists() {
+        anyhow::ensure!(
+            std::fs::read(destination)? == bytes,
+            "immutable analysis revision already exists with different content"
+        );
+        return Ok(());
     }
-    diff::atomic_write(destination, &serde_json::to_vec(db)?)
+    diff::atomic_write(destination, &bytes)
 }
 
 fn update_catalog(root: &Path, target: &str, index: &HistoryIndex) -> Result<()> {
@@ -155,6 +153,13 @@ fn update_catalog(root: &Path, target: &str, index: &HistoryIndex) -> Result<()>
 }
 
 fn build_key(db: &Database) -> String {
+    let revision = crate::hex::lower(&Sha256::digest(
+        serde_json::to_vec(db).expect("serializable IR"),
+    ));
+    format!("{}-{revision}", legacy_build_key(db))
+}
+
+fn legacy_build_key(db: &Database) -> String {
     let (guid, age_value) = pdb_identity(db);
     if guid.is_none()
         && db.binary.timestamp.is_none()
@@ -261,6 +266,7 @@ mod tests {
             is_code: true,
             forwarder: None,
             body_hash: hash.into(),
+            shape_hash: String::new(),
             exported: true,
             library: false,
             kind: Kind::CFunc,
@@ -299,6 +305,32 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root.join("index.json")).unwrap()).unwrap();
         assert_eq!(catalog.targets[0].target, "history-test");
         assert_eq!(catalog.targets[0].build_count, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_build_new_analysis_preserves_previous_revision_and_source_is_not_linked() {
+        let root = std::env::temp_dir().join(format!(
+            "windissect-history-revisions-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.json");
+        let first_db = database("1", "aaa");
+        std::fs::write(&source, serde_json::to_vec(&first_db).unwrap()).unwrap();
+        let first = record(&first_db, &root, Some(&source)).unwrap();
+        let saved = std::fs::read(first.directory.join("ir.json")).unwrap();
+        std::fs::write(&source, b"changed in place").unwrap();
+        assert_eq!(
+            std::fs::read(first.directory.join("ir.json")).unwrap(),
+            saved
+        );
+        let second = record(&database("1", "bbb"), &root, None).unwrap();
+        assert_ne!(first.key, second.key);
+        assert_eq!(
+            std::fs::read(first.directory.join("ir.json")).unwrap(),
+            saved
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

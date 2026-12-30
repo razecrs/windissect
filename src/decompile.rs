@@ -101,6 +101,14 @@ pub fn find_ida() -> Option<PathBuf> {
     {
         return Some(path);
     }
+    // Then the shared settings (`windissect settings set ida_path ...`, or the GUI/TUI).
+    if let Some(path) = crate::settings::Settings::load_or_default()
+        .text("ida_path")
+        .map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
+    }
 
     #[cfg(windows)]
     {

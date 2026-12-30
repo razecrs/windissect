@@ -1,7 +1,7 @@
 //! Target-independent intermediate representation consumed by every emitter.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a fact came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub enum Provenance {
     PeTailTarget,
     PeSafeSeh,
     PeEntryPoint,
+    /// A vftable named by the image's own MSVC RTTI (no PDB needed).
+    PeRtti,
     Pdb,
     Demangler,
     R2Infer,
@@ -158,6 +160,12 @@ pub struct Symbol {
     /// Reloc-normalized body hash for impl-change diffing; empty until disasm.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub body_hash: String,
+    /// Like `body_hash`, but what a call or reference points at is hashed only by kind
+    /// (an import by name, a jump inside the function by offset, anything else as `ext`).
+    /// It does not depend on symbol names, so a build without a PDB gets the same value as
+    /// the same code in a build with one: the key for carrying names across builds.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub shape_hash: String,
     pub exported: bool,
     /// CRT/STL/ETW boilerplate, not dui70's own.
     #[serde(default)]
@@ -363,6 +371,25 @@ pub enum EvidenceObservation {
     Text {
         text: String,
     },
+    /// A system service table entry as read from the image bytes (src/syscalls.rs).
+    SyscallTableEntry {
+        table: String,
+        number: u32,
+        target_rva: u32,
+        layout: String,
+    },
+    /// The PDB names a function starting exactly at `rva`.
+    PdbFunctionStart {
+        name: String,
+        rva: u32,
+    },
+    /// A user-mode stub export that loads a system call number (`mov r10, rcx; mov eax, N`).
+    SyscallStub {
+        image: String,
+        export: String,
+        number: u32,
+        reaches_syscall: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +471,13 @@ pub enum ClaimSubject {
     Text {
         category: String,
         text: String,
+    },
+    /// System call `number` of `table` ("nt", "win32k") is the service `name` at `target_rva`.
+    Syscall {
+        table: String,
+        number: u32,
+        name: String,
+        target_rva: u32,
     },
 }
 
@@ -547,13 +581,40 @@ pub struct ControlFlowEdge {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct FunctionAnalysis {
     pub rva: u32,
     pub size: u32,
     pub symbol_ids: Vec<String>,
+    /// When `spilled` is set this holds only the first instructions
+    /// (`stream::RESIDENT_HEAD`); the full stream is in the spill file.
     pub instructions: Vec<InstructionRecord>,
     pub cfg_edges: Vec<ControlFlowEdge>,
+    /// Set by `extract --stream disk|hybrid` when the stream was moved out of memory.
+    #[serde(skip)]
+    pub spilled: Option<crate::stream::SpilledStream>,
+}
+
+/// Written exactly as the derived form would be, so the IR does not depend on the
+/// stream mode. Spilled streams are pre-rendered for the pretty IR writer, which is
+/// the only writer used when instructions are retained (the only time streams spill).
+impl Serialize for FunctionAnalysis {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeStruct};
+        let mut state = serializer.serialize_struct("FunctionAnalysis", 5)?;
+        state.serialize_field("rva", &self.rva)?;
+        state.serialize_field("size", &self.size)?;
+        state.serialize_field("symbol_ids", &self.symbol_ids)?;
+        if let Some(spilled) = &self.spilled {
+            let (instructions, cfg_edges) = spilled.rendered().map_err(S::Error::custom)?;
+            state.serialize_field("instructions", &instructions)?;
+            state.serialize_field("cfg_edges", &cfg_edges)?;
+        } else {
+            state.serialize_field("instructions", &self.instructions)?;
+            state.serialize_field("cfg_edges", &self.cfg_edges)?;
+        }
+        state.end()
+    }
 }
 
 /// Proof-gated, emitter-ready semantic view derived from the observation graph.
@@ -690,6 +751,9 @@ pub struct Database {
     pub schema: u32,
     pub generated: String,
     pub tool: String,
+    /// The `ANALYSIS_REVISION` that produced this IR; 0 for IRs made before it was recorded.
+    #[serde(default)]
+    pub analysis: u32,
     pub binary: BinaryInfo,
     pub symbols: Vec<Symbol>,
     /// Diagnostics for PDB/RTTI type recovery. This explicitly distinguishes a
@@ -712,6 +776,10 @@ pub struct Database {
     pub evidence: Vec<Evidence>,
     #[serde(default)]
     pub claims: Vec<Claim>,
+    /// Explicit prerequisite claims. Missing, conflicted or cyclic premises
+    /// prevent promotion; legacy claims have no recorded prerequisites.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claim_dependencies: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub proofs: Vec<Proof>,
     #[serde(default)]
@@ -741,6 +809,18 @@ pub struct Database {
     /// exact shapes, Electron APIs, and IPC channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub electron: Option<crate::electron::ElectronApp>,
+    /// System call numbers of this build (ntoskrnl's and win32k's service tables), read
+    /// from the image and named by its PDB; see src/syscalls.rs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syscall_tables: Vec<crate::syscalls::SyscallTable>,
+}
+
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn same_sha256_hex(expected: Option<&str>, actual: &str) -> bool {
+    expected.is_some_and(|value| is_valid_sha256_hex(value) && value.eq_ignore_ascii_case(actual))
 }
 
 impl Database {
@@ -758,6 +838,7 @@ impl Database {
             .iter()
             .filter(|proof| {
                 proof.passed
+                    && !proof.obligations.is_empty()
                     && proof
                         .obligations
                         .iter()
@@ -771,10 +852,12 @@ impl Database {
             .filter(|conflict| !conflict.resolved)
             .flat_map(|conflict| conflict.claim_ids.iter().map(String::as_str))
             .collect();
-        self.claims
+        let eligible: BTreeSet<&str> = self
+            .claims
             .iter()
             .filter(|claim| {
                 claim.usability == Usability::Verified
+                    && !matches!(claim.status, ClaimStatus::Rejected | ClaimStatus::Candidate)
                     && !claim.evidence_ids.is_empty()
                     && claim
                         .evidence_ids
@@ -787,7 +870,24 @@ impl Database {
                     && !conflicted_claim_ids.contains(claim.id.as_str())
             })
             .map(|claim| claim.id.as_str())
-            .collect()
+            .collect();
+        let mut proven = BTreeSet::new();
+        loop {
+            let before = proven.len();
+            for id in &eligible {
+                if self.claim_dependencies.get(*id).is_none_or(|dependencies| {
+                    dependencies
+                        .iter()
+                        .all(|dependency| proven.contains(dependency.as_str()))
+                }) {
+                    proven.insert(*id);
+                }
+            }
+            if proven.len() == before {
+                break;
+            }
+        }
+        proven
     }
 
     /// All symbol IDs with independently proven addressability and signature
@@ -817,7 +917,10 @@ impl Database {
     /// A verified label is valid only when the claim is backed by recorded
     /// evidence, a passing proof, and no unresolved conflict.
     pub fn claim_is_proven(&self, claim: &Claim) -> bool {
-        if claim.usability != Usability::Verified || claim.evidence_ids.is_empty() {
+        if claim.usability != Usability::Verified
+            || matches!(claim.status, ClaimStatus::Rejected | ClaimStatus::Candidate)
+            || claim.evidence_ids.is_empty()
+        {
             return false;
         }
         let evidence_exists = claim
@@ -828,6 +931,7 @@ impl Database {
             self.proofs.iter().any(|proof| {
                 proof.id == id
                     && proof.passed
+                    && !proof.obligations.is_empty()
                     && proof
                         .obligations
                         .iter()
@@ -837,7 +941,16 @@ impl Database {
         let conflicted = self.conflicts.iter().any(|conflict| {
             !conflict.resolved && conflict.claim_ids.iter().any(|id| id == &claim.id)
         });
-        evidence_exists && proof_passed && !conflicted
+        evidence_exists
+            && proof_passed
+            && !conflicted
+            && self
+                .claim_dependencies
+                .get(&claim.id)
+                .is_none_or(|dependencies| {
+                    let proven = self.proven_claim_ids();
+                    dependencies.iter().all(|id| proven.contains(id.as_str()))
+                })
     }
 
     /// Callable output requires independently proven addressability and ABI
@@ -883,6 +996,15 @@ impl Database {
 }
 
 pub const SCHEMA_VERSION: u32 = 3;
+
+/// Bump when the same binary would give a different IR: a new hash, a new pass, a fix that
+/// changes names or signatures. Two IRs of different revisions differ in ways the binary
+/// does not, so `diff` warns, and `ReWindows` re-analyses older builds before comparing.
+///
+/// 1: before revisions were recorded. 2: function body hashes ignore where callees and
+/// data sit. 3: symbols carry `shape_hash`. 4: calls through the import address table are
+/// recognised, delay-loaded imports included, in `imports` and in both hashes.
+pub const ANALYSIS_REVISION: u32 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -931,6 +1053,28 @@ mod tests {
             }],
         });
         assert!(db.claim_is_proven(&claim));
+        db.claims.push(claim.clone());
+        db.claim_dependencies
+            .insert(claim.id.clone(), vec!["missing".into()]);
+        assert!(db.proven_claim_ids().is_empty());
+        db.claim_dependencies
+            .insert(claim.id.clone(), vec![claim.id.clone()]);
+        assert!(
+            db.proven_claim_ids().is_empty(),
+            "cycles cannot prove themselves"
+        );
+        db.claim_dependencies.clear();
+        assert_eq!(db.proven_claim_ids().len(), 1);
+        db.proofs[0].obligations.clear();
+        assert!(
+            db.proven_claim_ids().is_empty(),
+            "empty obligations fail closed"
+        );
+        db.proofs[0].obligations.push(ProofObligation {
+            name: "test".into(),
+            satisfied: true,
+            detail: "restored".into(),
+        });
 
         db.conflicts.push(Conflict {
             id: "conflict:test".into(),

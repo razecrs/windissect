@@ -12,10 +12,12 @@ pub struct Extracted {
     pub info: BinaryInfo,
     pub pdb_coverage: Option<serde_json::Value>,
     pub pdb_records: Vec<serde_json::Value>,
+    /// System service tables, when the PDB names them (ntoskrnl, win32k).
+    pub syscall_tables: Vec<crate::syscalls::SyscallTable>,
 }
 
 /// Creates a symbol shell with default flags. See `docs/architecture.md`.
-fn blank(id: String, mangled: String, vaddr: u64, exported: bool, prov: Provenance) -> Symbol {
+pub fn blank(id: String, mangled: String, vaddr: u64, exported: bool, prov: Provenance) -> Symbol {
     Symbol {
         id,
         mangled,
@@ -28,6 +30,7 @@ fn blank(id: String, mangled: String, vaddr: u64, exported: bool, prov: Provenan
         is_code: false,
         forwarder: None,
         body_hash: String::new(),
+        shape_hash: String::new(),
         exported,
         library: false,
         kind: Kind::Unknown,
@@ -55,6 +58,8 @@ pub fn from_pe(dll: &Path, pdb: Option<&Path>, retain_pdb_records: bool) -> Resu
     }
     let (pdb_symbols, pdb_coverage, pdb_records) =
         merge_pdb(&pe, pdb, base, &export_rvas, retain_pdb_records)?;
+    // Before the merge: the tables are PDB data publics, which it does not keep.
+    let syscall_tables = crate::syscalls::recover(&bytes, &pe, &pdb_symbols);
     let symbols = merge_exact_symbols(symbols, pdb_symbols);
     let info = binary_info(dll, &bytes, &pe, base);
     Ok(Extracted {
@@ -62,6 +67,7 @@ pub fn from_pe(dll: &Path, pdb: Option<&Path>, retain_pdb_records: bool) -> Resu
         info,
         pdb_coverage,
         pdb_records,
+        syscall_tables,
     })
 }
 
@@ -154,15 +160,24 @@ fn unwind_chain_root(
     current.begin_address
 }
 
+/// Gives code symbols their unwind extents and appends unwind-only functions.
+/// Indexed by RVA so a Chromium-sized binary (~1.9M unwind entries) is one pass
+/// rather than a scan of every symbol per entry.
 fn merge_unwind_symbols(mut symbols: Vec<Symbol>, unwind_symbols: Vec<Symbol>) -> Vec<Symbol> {
+    let mut first_code = std::collections::HashMap::<u32, usize>::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        if symbol.is_code {
+            first_code.entry(symbol.rva).or_insert(index);
+        }
+    }
     for unwind in unwind_symbols {
-        if let Some(existing) = symbols
-            .iter_mut()
-            .find(|symbol| symbol.rva == unwind.rva && symbol.is_code)
-        {
-            existing.size = unwind.size;
-            existing.procedure_size = unwind.procedure_size;
+        if let Some(&index) = first_code.get(&unwind.rva) {
+            symbols[index].size = unwind.size;
+            symbols[index].procedure_size = unwind.procedure_size;
         } else {
+            if unwind.is_code {
+                first_code.insert(unwind.rva, symbols.len());
+            }
             symbols.push(unwind);
         }
     }
@@ -561,8 +576,49 @@ fn codeview_guid(g: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{blank, merge_exact_symbols, rva_table};
+    use super::{blank, merge_exact_symbols, merge_unwind_symbols, rva_table};
     use crate::model::Provenance;
+
+    /// Builds a code symbol at `rva` with the given size.
+    fn code(rva: u32, size: u32, provenance: Provenance) -> crate::model::Symbol {
+        let mut symbol = blank(
+            format!("f{rva:x}"),
+            String::new(),
+            u64::from(rva),
+            false,
+            provenance,
+        );
+        symbol.rva = rva;
+        symbol.size = size;
+        symbol.is_code = true;
+        symbol
+    }
+
+    #[test]
+    fn unwind_merge_sizes_the_first_code_symbol_and_appends_the_rest() {
+        let mut data = code(0x1000, 0, Provenance::PeExport);
+        data.is_code = false;
+        let export = code(0x1000, 0, Provenance::PeExport);
+        let unwind = vec![
+            code(0x1000, 0x40, Provenance::PeExport),
+            code(0x2000, 0x10, Provenance::PeExport),
+            code(0x2000, 0x20, Provenance::PeExport),
+        ];
+
+        let merged = merge_unwind_symbols(vec![data, export], unwind);
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(
+            merged[0].size, 0,
+            "a data symbol at the same RVA is left alone"
+        );
+        assert_eq!(merged[1].size, 0x40);
+        assert_eq!(merged[2].rva, 0x2000);
+        assert_eq!(
+            merged[2].size, 0x20,
+            "a repeated RVA updates the appended symbol"
+        );
+    }
 
     #[test]
     fn pdb_data_identity_replaces_export_code_guess() {

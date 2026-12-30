@@ -339,6 +339,11 @@ fn write_crate_root(
         target.expected_timestamp,
     );
     lib.push_str(&resolver(dll, target.expected_timestamp));
+    let _ = writeln!(
+        lib,
+        "pub const EXPECTED_BINARY_SHA256: &str = {:?};",
+        db.binary.sha256.as_deref().unwrap_or("")
+    );
     if !bindings.flat_exported.is_empty() {
         let _ = write!(
             lib,
@@ -710,14 +715,20 @@ mod resolver {
 
 /// Absolute address of an internal function from its RVA. Requires the target
 /// module to be loaded in the current process.
+static VALIDATED_RESOLVER: core::sync::atomic::AtomicPtr<()> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Install an application-owned resolver. No timestamp-only fallback is used.
+/// # Safety
+/// The resolver must validate EXPECTED_BINARY_SHA256 and target architecture,
+/// bound each RVA, and keep the loaded module alive for every returned address.
+pub unsafe fn set_resolver(resolve: unsafe fn(usize) -> *const ()) {
+    VALIDATED_RESOLVER.store(resolve as *mut (), core::sync::atomic::Ordering::Release);
+}
 #[inline]
 pub fn resolve(rva: usize) -> *const () {
-    let base = resolver::base();
-    if base == 0 { return ::core::ptr::null(); }
-    let pe_offset = unsafe { ::core::ptr::read_unaligned((base + 0x3c) as *const u32) } as usize;
-    let image_size = unsafe { ::core::ptr::read_unaligned((base + pe_offset + 80) as *const u32) } as usize;
-    if rva >= image_size { return ::core::ptr::null(); }
-    base.checked_add(rva).map_or(::core::ptr::null(), |address| address as *const ())
+    let pointer = VALIDATED_RESOLVER.load(core::sync::atomic::Ordering::Acquire);
+    if pointer.is_null() { return core::ptr::null(); }
+    let callback: unsafe fn(usize) -> *const () = unsafe { core::mem::transmute(pointer) };
+    unsafe { callback(rva) }
 }
 "#
     .replace("__LEN__", &len.to_string())

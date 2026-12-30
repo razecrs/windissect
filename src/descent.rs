@@ -296,7 +296,7 @@ impl Image<'_> {
 }
 
 /// RVAs of every absolute-address fixup in the base relocation table.
-fn relocated_slots(pe: &PE<'_>) -> BTreeSet<u32> {
+pub fn relocated_slots(pe: &PE<'_>) -> BTreeSet<u32> {
     let Some(relocations) = pe.relocation_data.as_ref() else {
         return BTreeSet::new();
     };

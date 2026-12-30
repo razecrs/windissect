@@ -2,6 +2,7 @@
 
 mod archive;
 mod asar;
+mod cli_schema;
 mod decompile;
 mod demangle;
 mod descent;
@@ -27,24 +28,33 @@ mod oracle;
 mod pdbsym;
 mod pdbtype;
 mod pgressive;
+mod prefix_base;
 mod prove_member_call;
 mod recovery_plan;
 mod refine;
 mod reflection;
+mod rewindows;
 mod rtti;
+mod scorecard;
+mod selfupdate;
 mod semantic;
 mod semantic_emit;
 mod semantic_probe;
 mod semantic_score;
 mod semantic_validate;
+mod settings;
+mod stream;
 mod strings;
+mod syscalls;
 mod typeparse;
 mod verify;
 mod winmd;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use model::{Capability, CapabilityStatus, Database, Provenance, SCHEMA_VERSION};
+use model::{
+    ANALYSIS_REVISION, Capability, CapabilityStatus, Database, Provenance, SCHEMA_VERSION,
+};
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -107,6 +117,11 @@ enum Cmd {
         /// Retain decoded instructions and CFG edges for interactive navigation.
         #[arg(long)]
         retain_instructions: bool,
+        /// Where decoded instruction streams wait until the IR is written: `ram` (default),
+        /// `disk` (a temporary spill file beside the output) or `hybrid` (memory up to a
+        /// quarter of free RAM, then disk). The IR is identical in every mode.
+        #[arg(long, value_enum, default_value_t = stream::StreamMode::Ram)]
+        stream: stream::StreamMode,
     },
     /// Exhaustively collect PE/PDB observations and write a resumable inventory.
     Pgressive {
@@ -144,8 +159,10 @@ enum Cmd {
         /// Binaries, or directories of them.
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        #[arg(long, default_value = "https://msdl.microsoft.com/download/symbols")]
-        server: String,
+        /// Symbol server to report URLs for (default: the first of the configured
+        /// `symbol_servers`, see `windissect settings`).
+        #[arg(long)]
+        server: Option<String>,
         /// Emit JSON instead of a table.
         #[arg(long)]
         json: bool,
@@ -250,13 +267,10 @@ enum Cmd {
         #[arg(short, long, default_value = "ir/symbols.json")]
         ir: PathBuf,
     },
-    /// Validate the IR against invariants + ground-truth spot checks.
+    /// Validate the IR against the invariants every binary's IR must hold.
     Verify {
         #[arg(short, long, default_value = "ir/symbols.json")]
         ir: PathBuf,
-        /// Optional target-specific golden checks (currently: dui70).
-        #[arg(long)]
-        profile: Option<String>,
     },
     /// Generate codebase and API markdown documentation (like Doxygen).
     Doc {
@@ -282,8 +296,54 @@ enum Cmd {
         #[arg(long, default_value = "history")]
         history: PathBuf,
     },
+    /// `ReWindows` storage: split an IR into small deterministic files (git stores a new build
+    /// as a delta, and a diff shows what changed, not what moved), or join them back.
+    Rewindows {
+        #[command(subcommand)]
+        action: RewindowsAction,
+    },
     /// Validate a manual evidence corpus used to gate an automated rule.
     ValidateEvidencePack { pack: PathBuf },
+    /// List an IR's system call tables; with --stubs, verify each number against ntdll/win32u.
+    Syscalls {
+        #[arg(short, long)]
+        ir: PathBuf,
+        /// User-mode stub images (ntdll.dll, win32u.dll) whose `Nt*` exports name the numbers.
+        #[arg(long)]
+        stubs: Vec<PathBuf>,
+        /// Where to write the verified IR (default: over --ir).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Show or change the settings the CLI, TUI, GUI and fleet share (a JSON file you can
+    /// also edit by hand).
+    Settings {
+        #[command(subcommand)]
+        action: Option<SettingsAction>,
+    },
+    /// Install the latest Windissect release (or `--version`) over this installation.
+    Update {
+        /// Install this release instead of the latest, e.g. 1.5.0.
+        #[arg(long)]
+        version: Option<String>,
+        /// Only report whether a newer release exists.
+        #[arg(long)]
+        check: bool,
+        /// Install a release older than 1.5.0 (which has no `update`) without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Install an older Windissect release: the one before this, or the version given.
+    Rollback {
+        /// Release to install, e.g. 1.0.1.
+        version: Option<String>,
+        /// List the published releases instead of installing one.
+        #[arg(long)]
+        list: bool,
+        /// Install a release older than 1.5.0 (which has no `update`) without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Import normalized IDA/r2 observations into an IR proof graph.
     ImportOracle {
         ir: PathBuf,
@@ -303,6 +363,26 @@ enum Cmd {
         precision_threshold: f64,
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Report how much of each analyzed binary is proven: claims, vtable
+    /// slots, types, classes, enums and open conflicts, plus a corpus total.
+    Scorecard {
+        /// IR files, workspace directories (their `ir/`), or directories of IR files.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Write the full scorecard as JSON, for comparing releases.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Write the scorecard as Markdown.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+    },
+    /// Describe every command and argument as JSON, for front ends (the GUI and TUI build
+    /// their forms from it).
+    Commands {
+        /// Emit JSON (the only format; accepted for symmetry with other commands).
+        #[arg(long)]
+        json: bool,
     },
     #[command(hide = true)]
     SemanticProbeHelper {
@@ -399,6 +479,13 @@ fn main() -> Result<()> {
         );
         return launch_tui();
     };
+    // Machine-read output (commands, settings schema) stays free of the update notice.
+    if !matches!(
+        command,
+        Cmd::Update { .. } | Cmd::Rollback { .. } | Cmd::Commands { .. }
+    ) {
+        selfupdate::startup_notice();
+    }
     dispatch(command)
 }
 
@@ -431,16 +518,21 @@ fn dispatch(command: Cmd) -> Result<()> {
             pdb,
             pgressive,
             retain_instructions,
+            stream,
         } => {
             if pgressive {
-                pgressive::run(&dll, pdb.as_deref(), &out, None)
+                pgressive::run(&dll, pdb.as_deref(), &out, None, stream)
             } else {
-                extract_to(&dll, &out, pdb.as_deref(), retain_instructions)
+                extract_streamed(&dll, &out, pdb.as_deref(), retain_instructions, stream)
             }
         }
-        Cmd::Pgressive { dll, pdb, out, ir } => {
-            pgressive::run(&dll, pdb.as_deref(), &out, ir.as_deref())
-        }
+        Cmd::Pgressive { dll, pdb, out, ir } => pgressive::run(
+            &dll,
+            pdb.as_deref(),
+            &out,
+            ir.as_deref(),
+            stream::StreamMode::Ram,
+        ),
         Cmd::EmitCpp { qualified, ir } => emit_cpp(&qualified, &ir),
         Cmd::EmitHeaders { out, ir } => emit_headers_command(&ir, &out),
         Cmd::EmitRust { out, ir } => emit_rust_command(&ir, &out),
@@ -473,7 +565,14 @@ fn dispatch(command: Cmd) -> Result<()> {
             files,
             server,
             json,
-        } => archive::symbols_command(&files, &server, json),
+        } => {
+            let server = server.unwrap_or_else(|| {
+                settings::Settings::load_or_default()
+                    .symbol_servers()
+                    .remove(0)
+            });
+            archive::symbols_command(&files, &server, json)
+        }
         Cmd::Manifest {
             paths,
             area,
@@ -482,7 +581,7 @@ fn dispatch(command: Cmd) -> Result<()> {
         } => archive::manifest_command(&paths, &area, recursive, out.as_deref()),
         Cmd::Catalog { history, out } => archive::catalog_command(&history, out.as_deref()),
         Cmd::Classes { ir } => list_classes(&ir),
-        Cmd::Verify { ir, profile } => verify_command(&ir, profile.as_deref()),
+        Cmd::Verify { ir } => verify_command(&ir),
         Cmd::Doc { out, ir } => doc_command(&ir, &out),
         Cmd::Diff {
             old,
@@ -491,7 +590,27 @@ fn dispatch(command: Cmd) -> Result<()> {
             markdown_out,
         } => diff_command(&old, &new, json_out.as_deref(), markdown_out.as_deref()),
         Cmd::RecordBuild { ir, history: root } => record_build_command(&ir, &root),
+        Cmd::Rewindows { action } => match action {
+            RewindowsAction::Split { ir, out } => rewindows::split_command(&ir, &out),
+            RewindowsAction::Join {
+                dir,
+                out,
+                without_build,
+            } => rewindows::join_command(&dir, &out, without_build),
+        },
         Cmd::ValidateEvidencePack { pack } => validate_pack_command(&pack),
+        Cmd::Syscalls { ir, stubs, out } => syscalls::command(&ir, &stubs, out.as_deref()),
+        Cmd::Settings { action } => {
+            settings_command(action.unwrap_or(SettingsAction::Show { json: false }))
+        }
+        Cmd::Update {
+            version,
+            check,
+            yes,
+        } => selfupdate::update_command(version.as_deref(), check, yes),
+        Cmd::Rollback { version, list, yes } => {
+            selfupdate::rollback_command(version.as_deref(), list, yes)
+        }
         Cmd::ImportOracle {
             ir,
             oracle: input,
@@ -509,6 +628,17 @@ fn dispatch(command: Cmd) -> Result<()> {
             precision_threshold,
             out,
         } => score_semantic_command(&ir, &oracle, precision_threshold, out.as_deref()),
+        Cmd::Scorecard {
+            inputs,
+            json_out,
+            markdown_out,
+        } => scorecard_command(&inputs, json_out.as_deref(), markdown_out.as_deref()),
+        Cmd::Commands { json: _ } => {
+            use clap::CommandFactory;
+            let schema = cli_schema::schema(&Cli::command());
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(())
+        }
     }
 }
 
@@ -548,7 +678,7 @@ fn analyze_command(binary: &Path, pdb: Option<&Path>, out: Option<&Path>) -> Res
         println!("candidate pseudocode: skipped (IDA/Hex-Rays not detected)");
     }
     anyhow::ensure!(
-        verify::run_profile(&load_ir(&ir)?, None),
+        verify::run(&load_ir(&ir)?),
         "generated IR failed verification"
     );
 
@@ -707,8 +837,8 @@ fn emit_asm_command(ir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_command(ir: &Path, profile: Option<&str>) -> Result<()> {
-    if !verify::run_profile(&load_ir(ir)?, profile) {
+fn verify_command(ir: &Path) -> Result<()> {
+    if !verify::run(&load_ir(ir)?) {
         std::process::exit(1);
     }
     Ok(())
@@ -759,6 +889,146 @@ fn record_build_command(ir: &Path, root: &Path) -> Result<()> {
         previous,
         result.directory.display()
     );
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum RewindowsAction {
+    /// Split an IR into OUT/meta.json, OUT/structure/ and OUT/layout/ (replacing those three;
+    /// anything else in OUT stays).
+    Split {
+        ir: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Join a split directory back into one IR file.
+    Join {
+        dir: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Leave the proof graph out when `build/` is absent, as in `ReWindows` repos (their
+        /// release asset has the full IR).
+        #[arg(long)]
+        without_build: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    /// List every setting with its value, default and meaning.
+    Show {
+        /// Print the values as the JSON the file holds (defaults filled in).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print where the settings file is.
+    Path,
+    /// Print one setting's value.
+    Get { key: String },
+    /// Change one setting (lists comma-separated; an empty value resets it).
+    Set { key: String, value: String },
+    /// Put one setting back to its default.
+    Reset { key: String },
+    /// Open the settings file in an editor ($VISUAL, $EDITOR, else notepad or xdg-open).
+    Edit,
+    /// Print every setting's name, type, choices, default and value as JSON (for tools).
+    Schema,
+}
+
+fn settings_command(action: SettingsAction) -> Result<()> {
+    use anyhow::Context as _;
+    use settings::Settings;
+    let load = || Settings::load().map_err(|e| anyhow::anyhow!(e));
+    match action {
+        SettingsAction::Show { json } => {
+            let s = load()?;
+            if json {
+                let values: serde_json::Map<String, serde_json::Value> = settings::KEYS
+                    .iter()
+                    .map(|k| (k.name.to_string(), s.get(k.name)))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&values)?);
+                return Ok(());
+            }
+            let file =
+                settings::path().map_or_else(|| "(none)".into(), |p| p.display().to_string());
+            println!("{file}\n");
+            for k in settings::KEYS {
+                let value = s.get(k.name);
+                let shown = if value.is_null() {
+                    "(unset)".to_string()
+                } else {
+                    value.to_string()
+                };
+                let mark = if s.is_set(k.name) { "" } else { "  (default)" };
+                println!("{:<20} {shown}{mark}", k.name);
+                println!("{:<20} {}", "", k.description);
+            }
+            println!("\nsymbol servers in use: {}", s.symbol_servers().join(", "));
+            for unknown in s.unknown_keys() {
+                println!("note: {unknown} is not a setting this version knows; it is kept");
+            }
+        }
+        SettingsAction::Path => {
+            let path = settings::path().context("no per-user settings folder")?;
+            println!("{}", path.display());
+        }
+        SettingsAction::Get { key } => {
+            settings::key(&key).ok_or_else(|| anyhow::anyhow!("unknown setting {key}"))?;
+            println!("{}", load()?.get(&key));
+        }
+        SettingsAction::Set { key, value } => {
+            let mut s = load()?;
+            s.set_text(&key, &value).map_err(|e| anyhow::anyhow!(e))?;
+            let path = s.save().map_err(|e| anyhow::anyhow!(e))?;
+            println!("{key} = {} ({})", s.get(&key), path.display());
+        }
+        SettingsAction::Reset { key } => {
+            let mut s = load()?;
+            s.reset(&key).map_err(|e| anyhow::anyhow!(e))?;
+            s.save().map_err(|e| anyhow::anyhow!(e))?;
+            println!("{key} = {} (default)", s.get(&key));
+        }
+        SettingsAction::Edit => {
+            let s = load()?;
+            // Write the file first so the editor opens something, with the defaults the
+            // user is most likely to change filled in.
+            let path = match settings::path() {
+                Some(p) if p.exists() => p,
+                _ => {
+                    let mut seeded = s;
+                    for k in settings::KEYS {
+                        let default = (k.default)();
+                        if !seeded.is_set(k.name) && !default.is_null() {
+                            seeded
+                                .set_value(k.name, default)
+                                .map_err(|e| anyhow::anyhow!(e))?;
+                        }
+                    }
+                    seeded.save().map_err(|e| anyhow::anyhow!(e))?
+                }
+            };
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .unwrap_or_else(|_| {
+                    if cfg!(windows) {
+                        "notepad".into()
+                    } else {
+                        "xdg-open".into()
+                    }
+                });
+            let status = std::process::Command::new(&editor)
+                .arg(&path)
+                .status()
+                .with_context(|| format!("starting {editor}"))?;
+            anyhow::ensure!(status.success(), "{editor} exited with {status}");
+            // Report a broken edit right away rather than at the next run.
+            Settings::load().map_err(|e| anyhow::anyhow!(e))?;
+        }
+        SettingsAction::Schema => {
+            println!("{}", serde_json::to_string_pretty(&load()?.schema_json())?);
+        }
+    }
     Ok(())
 }
 
@@ -821,18 +1091,51 @@ fn run_semantic_refinement(db: &mut Database, options: &RefineArgs) -> Result<()
         println!("manual semantic evidence: {imported} fields");
     }
     semantic::project(db);
-    let summary = semantic_emit::emit(db, &options.semantic_out)?;
-    let checks = semantic_validate::run(
-        &options.semantic_out,
-        &semantic_emit::target_stem(&db.binary.file),
-    )?;
+    let parent = options
+        .semantic_out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staged = parent.join(format!(
+        ".windissect-semantic-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&staged)?;
+    run_semantic_probe(db, binary, options, &staged)?;
+    semantic::project(db);
+    let summary = semantic_emit::emit(db, &staged)?;
+    let checks = semantic_validate::run(&staged, &semantic_emit::target_stem(&db.binary.file))?;
     anyhow::ensure!(
-        checks.iter().all(|check| check.status != "failed"),
+        checks.iter().all(|check| check.status == "passed"),
         "semantic compiler round-trip failed; see {}/layout-check/compiler-validation.json",
-        options.semantic_out.display()
+        staged.display()
     );
-    run_semantic_probe(db, binary, options)?;
-    let recovery = recovery_plan::emit(db, &options.semantic_out)?;
+    let recovery = recovery_plan::emit(db, &staged)?;
+    diff::atomic_write(
+        &staged.join("analysis-manifest.json"),
+        &serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1, "binary_sha256": db.binary.sha256,
+            "validation": checks, "representation": "storage-view", "abi_alignment_verified": false
+        }))?,
+    )?;
+    let previous = parent.join(format!(
+        ".windissect-previous-{}-{nonce}",
+        std::process::id()
+    ));
+    let had_previous = options.semantic_out.exists();
+    if had_previous {
+        std::fs::rename(&options.semantic_out, &previous)?;
+    }
+    if let Err(error) = std::fs::rename(&staged, &options.semantic_out) {
+        if had_previous {
+            std::fs::rename(&previous, &options.semantic_out)?;
+        }
+        return Err(error.into());
+    }
     println!(
         "semantic: {} verified/{} candidate complete classes, {} verified field/storage facts ({} named, {} unnamed), {} verified bases, {} verified vtables/{} slots, {} verified/{} candidate enums -> {}",
         summary.verified_classes,
@@ -857,8 +1160,13 @@ fn run_semantic_refinement(db: &mut Database, options: &RefineArgs) -> Result<()
     Ok(())
 }
 
-fn run_semantic_probe(db: &mut Database, binary: &Path, options: &RefineArgs) -> Result<()> {
-    let probe_out = options.semantic_out.join("probe-result.json");
+fn run_semantic_probe(
+    db: &mut Database,
+    binary: &Path,
+    options: &RefineArgs,
+    output: &Path,
+) -> Result<()> {
+    let probe_out = output.join("probe-result.json");
     if let Some(manifest_path) = &options.probe_manifest {
         let manifest = semantic_probe::load_and_validate(db, binary, manifest_path)?;
         semantic_probe::run_isolated(binary, manifest_path, &probe_out, manifest.timeout_ms)?;
@@ -928,6 +1236,57 @@ fn score_semantic_command(
     Ok(())
 }
 
+fn scorecard_command(
+    inputs: &[PathBuf],
+    json_out: Option<&Path>,
+    markdown_out: Option<&Path>,
+) -> Result<()> {
+    let irs = scorecard::collect_irs(inputs)?;
+    anyhow::ensure!(!irs.is_empty(), "no IR files found in the given inputs");
+    let mut modules = Vec::with_capacity(irs.len());
+    for ir in &irs {
+        let module = ir.file_stem().map_or_else(
+            || ir.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        // A directory can hold JSON that is not an IR; skip it rather than fail the run.
+        let db = match load_ir(ir) {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!("skipping {}: {error}", ir.display());
+                continue;
+            }
+        };
+        let score = match scorecard::projection_for(ir, &db)? {
+            scorecard::Projection::Absent => scorecard::score_module(&module, &db, None),
+            scorecard::Projection::Matched { path, model } => {
+                let mut score = scorecard::score_module(&module, &db, Some(&model));
+                score.semantic_source = Some(path.display().to_string());
+                score
+            }
+            scorecard::Projection::Refused { path, reason } => {
+                eprintln!(
+                    "{module}: not using {}: {reason}; counting the IR's own semantic section",
+                    path.display()
+                );
+                let mut score = scorecard::score_module(&module, &db, None);
+                score.semantic_refused = Some(reason);
+                score
+            }
+        };
+        modules.push(score);
+    }
+    let card = scorecard::assemble(modules);
+    print!("{}", scorecard::render_table(&card));
+    if let Some(path) = json_out {
+        diff::atomic_write(path, &serde_json::to_vec_pretty(&card)?)?;
+    }
+    if let Some(path) = markdown_out {
+        diff::atomic_write(path, scorecard::render_markdown(&card).as_bytes())?;
+    }
+    Ok(())
+}
+
 fn load_ir(path: &Path) -> Result<Database> {
     let bytes = std::fs::read(path)?;
     Ok(serde_json::from_slice::<Database>(&bytes)?.migrate())
@@ -948,11 +1307,40 @@ fn list_classes(ir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reflection, then the vftable-prefix comparison of the template bases it
+/// names. The comparison also needs rtti's named slots, so it runs here; it
+/// records evidence, not proof. Returns how many bases matched.
+fn recover_reflection_and_prefix_bases(db: &mut Database, pe_bytes: &[u8]) -> usize {
+    reflection::recover_reflection(db, pe_bytes);
+    prefix_base::record_template_base_prefixes(db)
+}
+
 pub(crate) fn extract_to(
     dll: &Path,
     out: &Path,
     pdb: Option<&Path>,
     retain_instruction_graph: bool,
+) -> Result<()> {
+    extract_streamed(
+        dll,
+        out,
+        pdb,
+        retain_instruction_graph,
+        stream::StreamMode::Ram,
+    )
+}
+
+/// [`extract_to`] with instruction streams kept where `stream` says until the IR is written.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential extraction pipeline kept together for clear phase timing"
+)]
+pub(crate) fn extract_streamed(
+    dll: &Path,
+    out: &Path,
+    pdb: Option<&Path>,
+    retain_instruction_graph: bool,
+    stream: stream::StreamMode,
 ) -> Result<()> {
     file_access::ensure_readable(dll)?;
     let extraction_started = Instant::now();
@@ -984,10 +1372,15 @@ pub(crate) fn extract_to(
     let mut db = Database {
         schema: SCHEMA_VERSION,
         generated: date_today(),
-        tool: "rust: goblin + msvc-demangler + pdb".into(),
+        tool: format!(
+            "windissect {} (goblin, msvc-demangler, pdb)",
+            env!("CARGO_PKG_VERSION")
+        ),
+        analysis: ANALYSIS_REVISION,
         binary: ex.info,
         symbols: ex.symbols,
         pdb_records: ex.pdb_records,
+        syscall_tables: std::mem::take(&mut ex.syscall_tables),
         ..Default::default()
     };
     let pdb_coverage = ex.pdb_coverage.take();
@@ -1012,13 +1405,14 @@ pub(crate) fn extract_to(
 
     // Phase C: Static Enrichment (function sizes, reloc-normalized body hashes, call graph, Win32 imports)
     let pe_bytes = std::fs::read(dll)?;
-    enrich::enrich_database(&mut db, &pe_bytes)?;
+    let mut plan = stream::StreamPlan::new(stream, retain_instruction_graph, out);
+    enrich::enrich_database(&mut db, &pe_bytes, &mut plan)?;
+    drop(plan);
     eprintln!(
         "[timing] disassembly-and-cfg: {:.3}s",
         phase_started.elapsed().as_secs_f64()
     );
     phase_started = Instant::now();
-    configure_instruction_retention(&mut db, retain_instruction_graph);
 
     // Phase C.5: recover MSVC vftables directly from PE data. This remains
     // available when Microsoft's public PDB has an empty/stripped TPI stream.
@@ -1040,9 +1434,9 @@ pub(crate) fn extract_to(
     phase_started = Instant::now();
 
     // Phase D: Reflection System Recovery
-    reflection::recover_reflection(&mut db, &pe_bytes);
+    let prefix_bases = recover_reflection_and_prefix_bases(&mut db, &pe_bytes);
     eprintln!(
-        "[timing] reflection: {:.3}s",
+        "[timing] reflection: {:.3}s ({prefix_bases} template bases with matching vftable prefixes)",
         phase_started.elapsed().as_secs_f64()
     );
     phase_started = Instant::now();
@@ -1059,6 +1453,27 @@ pub(crate) fn extract_to(
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Run consumers before discarding the graph for compact serialization.
+    refine::apply_generic_rules(&mut db);
+    eprintln!(
+        "[timing] generic-rules: {:.3}s",
+        phase_started.elapsed().as_secs_f64()
+    );
+    phase_started = Instant::now();
+    // Last, so no later pass rewrites them: the service tables' claims start unproven and
+    // `windissect syscalls --stubs` proves them.
+    syscalls::build_proofs(&mut db);
+    eprintln!(
+        "[timing] syscall-proofs: {:.3}s",
+        phase_started.elapsed().as_secs_f64()
+    );
+    phase_started = Instant::now();
+    configure_instruction_retention(&mut db, retain_instruction_graph);
+    eprintln!(
+        "[timing] instruction-retention: {:.3}s",
+        phase_started.elapsed().as_secs_f64()
+    );
+    phase_started = Instant::now();
     let serialized_bytes = write_ir_atomic(out, &db, retain_instruction_graph)?;
     eprintln!(
         "[timing] serialize-ir: {:.3}s ({} bytes)",
@@ -1104,8 +1519,22 @@ fn write_ir_atomic(path: &Path, db: &Database, pretty: bool) -> Result<u64> {
 
 fn configure_instruction_retention(db: &mut Database, retain: bool) {
     if !retain {
-        db.functions.clear();
-        db.functions.shrink_to_fit();
+        // The instruction streams and CFG are what make an IR huge (shell32: 14 MB without
+        // them, 554 MB with); the function list itself (RVA, size, symbols) is small, and
+        // a viewer can list functions from it, so only the streams go. Freeing them is
+        // millions of small deallocations (two minutes for Blender), so they are moved out
+        // and freed on another thread while the IR is written.
+        let streams: Vec<_> = db
+            .functions
+            .iter_mut()
+            .map(|function| {
+                (
+                    std::mem::take(&mut function.instructions),
+                    std::mem::take(&mut function.cfg_edges),
+                )
+            })
+            .collect();
+        std::thread::spawn(move || drop(streams));
     }
     db.capabilities
         .retain(|capability| capability.id != "canonical-x86-instructions-cfg-retention");
@@ -1221,6 +1650,7 @@ fn report(db: &Database, out: &Path) {
     let tail_targets = provenance_count(Provenance::PeTailTarget);
     let safe_seh_handlers = provenance_count(Provenance::PeSafeSeh);
     let entry_points = provenance_count(Provenance::PeEntryPoint);
+    let rtti_tables = provenance_count(Provenance::PeRtti);
     let other = n
         - pdb_named
         - exported_symbols
@@ -1230,12 +1660,14 @@ fn report(db: &Database, out: &Path) {
         - call_targets
         - tail_targets
         - safe_seh_handlers
-        - entry_points;
+        - entry_points
+        - rtti_tables;
     println!(
         "provenance: {pdb_named} PDB, {exported_symbols} export table, \
          {unwind_functions} PE unwind, {unwind_handlers} unwind handlers, \
          {guard_cf_functions} Guard CF, {safe_seh_handlers} SafeSEH, {entry_points} entry point, \
-         {call_targets} direct-call candidates, {tail_targets} tail-target candidates, {other} other"
+         {call_targets} direct-call candidates, {tail_targets} tail-target candidates, \
+         {rtti_tables} RTTI vftables, {other} other"
     );
 }
 
@@ -1303,13 +1735,15 @@ mod main_tests {
                 symbol_ids: vec!["sample".into()],
                 instructions: Vec::new(),
                 cfg_edges: Vec::new(),
+                spilled: None,
             }],
             ..Database::default()
         };
 
         configure_instruction_retention(&mut db, false);
 
-        assert!(db.functions.is_empty());
+        assert_eq!(db.functions.len(), 1, "the function list stays");
+        assert!(db.functions[0].instructions.is_empty() && db.functions[0].cfg_edges.is_empty());
         assert!(db.capabilities.iter().any(|capability| {
             capability.id == "canonical-x86-instructions-cfg-retention"
                 && matches!(

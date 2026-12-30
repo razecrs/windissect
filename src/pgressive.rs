@@ -34,7 +34,13 @@ struct Inventory {
     coverage: BTreeMap<&'static str, &'static str>,
 }
 
-pub fn run(dll: &Path, pdb: Option<&Path>, out: &Path, existing_ir: Option<&Path>) -> Result<()> {
+pub fn run(
+    dll: &Path,
+    pdb: Option<&Path>,
+    out: &Path,
+    existing_ir: Option<&Path>,
+    stream: crate::stream::StreamMode,
+) -> Result<()> {
     let (db, ir_path): (Database, PathBuf) = if let Some(path) = existing_ir {
         (
             serde_json::from_slice(&std::fs::read(path)?)?,
@@ -43,14 +49,10 @@ pub fn run(dll: &Path, pdb: Option<&Path>, out: &Path, existing_ir: Option<&Path
     } else {
         std::fs::create_dir_all(out)?;
         let ir_path = out.join("inventory.ir.json");
-        crate::extract_to(dll, &ir_path, pdb, true)?;
+        crate::extract_streamed(dll, &ir_path, pdb, true, stream)?;
         (serde_json::from_slice(&std::fs::read(&ir_path)?)?, ir_path)
     };
-    let verified_claims = db
-        .claims
-        .iter()
-        .filter(|claim| matches!(claim.usability, crate::model::Usability::Verified))
-        .count();
+    let verified_claims = db.proven_claim_ids().len();
     let inventory = Inventory {
         schema: db.schema,
         target: db.binary.file.clone(),

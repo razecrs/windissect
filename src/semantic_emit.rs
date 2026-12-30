@@ -84,6 +84,20 @@ pub fn emit(db: &Database, root: &Path) -> Result<Summary> {
     )?;
     crate::diff::atomic_write(&root.join("report.md"), markdown(db, &summary).as_bytes())?;
     emit_rust(db, &verified, &stem, &verified_classes, &verified_enums)?;
+    crate::diff::atomic_write(
+        &root.join("capabilities.json"),
+        &serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "representation": "storage-view",
+            "classes": db.semantic.classes.iter().map(|class| serde_json::json!({
+                "name": class.qualified_name,
+                "storage_size": class.size,
+                "alignment": class.alignment,
+                "abi_compatible_by_value": false,
+                "note": "Byte storage and offset facts do not establish original C++ layout or parameter ABI"
+            })).collect::<Vec<_>>()
+        }))?,
+    )?;
     Ok(summary)
 }
 
@@ -161,25 +175,23 @@ fn verified_cpp(
     out.push_str("namespace windissect::semantic::verified {\n\n");
     let mut used_names = BTreeSet::new();
     for (index, item) in enums.iter().enumerate() {
-        let name = unique_sanitized(&item.qualified_name, index, &mut used_names);
-        let underlying = cpp_integer_type(item.underlying_type.as_deref().unwrap_or("i64"));
+        let name = unique_sanitized_cpp(&item.qualified_name, index, &mut used_names);
+        let underlying_key = item.underlying_type.as_deref().unwrap_or("i64");
+        let underlying = cpp_integer_type(underlying_key);
         let _ = writeln!(out, "enum class {name} : {underlying} {{");
         let mut seen = BTreeSet::new();
         for value in &item.values {
-            let label = sanitize(&value.name);
+            let label = sanitize_cpp(&value.name);
             if !seen.insert(label.clone()) {
                 continue;
             }
-            let enum_value = project_enum_value(
-                item.underlying_type.as_deref().unwrap_or("i64"),
-                value.value,
-            );
+            let enum_value = format_cpp_enum_value(underlying_key, value.value);
             let _ = writeln!(out, "    {label} = {enum_value},");
         }
         out.push_str("};\n\n");
     }
     for (index, class) in classes.iter().enumerate() {
-        let name = unique_sanitized(&class.qualified_name, index, &mut used_names);
+        let name = unique_sanitized_cpp(&class.qualified_name, index, &mut used_names);
         emit_layout(&mut out, class, &name);
     }
     out.push_str("} // namespace windissect::semantic::verified\n");
@@ -332,10 +344,11 @@ fn emit_layout(out: &mut String, class: &SemanticClass, name: &str) {
             if width == 0 {
                 continue;
             }
-            let label = field
+            let label_base = field
                 .name
                 .as_deref()
-                .map_or_else(|| format!("field_{index}"), sanitize);
+                .map_or_else(|| format!("field_{index}"), sanitize_cpp);
+            let label = format!("{label_base}_{index}");
             let _ = writeln!(out, "    std::byte {label}[0x{width:X}];");
             written = true;
             max_width = max_width.max(width);
@@ -404,12 +417,9 @@ fn emit_metadata(out: &mut String, class: &SemanticClass, name: &str) {
             "    static constexpr std::size_t {label}_offset = 0x{:X};",
             field.offset
         );
-        if let (Some(bit_offset), Some(bit_size)) = (field.bit_offset, field.bit_size) {
-            let mask = if bit_size == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << bit_size) - 1) << bit_offset
-            };
+        if let (Some(bit_offset), Some(bit_size)) = (field.bit_offset, field.bit_size)
+            && let Some(mask) = bitfield_mask(bit_offset, bit_size)
+        {
             let _ = writeln!(
                 out,
                 "    static constexpr std::uint64_t {label}_mask = 0x{mask:X}ULL;"
@@ -426,6 +436,9 @@ fn emit_metadata(out: &mut String, class: &SemanticClass, name: &str) {
         }
     }
     for (table_index, table) in class.vtables.iter().enumerate() {
+        if table.status != SemanticStatus::Verified {
+            continue;
+        }
         if let Some(offset) = table.object_offset {
             let _ = writeln!(
                 out,
@@ -433,6 +446,9 @@ fn emit_metadata(out: &mut String, class: &SemanticClass, name: &str) {
             );
         }
         for slot in &table.slots {
+            if slot.status != SemanticStatus::Verified {
+                continue;
+            }
             let method = slot
                 .method_name
                 .as_deref()
@@ -456,6 +472,10 @@ fn preamble(db: &Database, candidate: bool) -> String {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits the semantic Rust crate layout and modules together"
+)]
 fn emit_rust(
     db: &Database,
     root: &Path,
@@ -463,7 +483,7 @@ fn emit_rust(
     classes: &[&SemanticClass],
     enums: &[&crate::model::SemanticEnum],
 ) -> Result<()> {
-    let crate_name = format!("{}-semantic", stem.to_ascii_lowercase().replace('_', "-"));
+    let crate_name = format!("{}-semantic", cargo_crate_stem(stem));
     let cargo = format!(
         "[package]\nname = {crate_name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[dependencies]\n\n# Standalone crate: builds on its own even when generated inside another\n# Cargo workspace.\n[workspace]\n"
     );
@@ -491,7 +511,7 @@ fn emit_rust(
             let _ = writeln!(
                 lib,
                 "    pub const {label}: Self = Self({});",
-                project_enum_value(underlying, value.value)
+                format_rust_enum_value(underlying, value.value)
             );
         }
         lib.push_str("}\n\n");
@@ -504,13 +524,21 @@ fn emit_rust(
             let mut written = false;
             let mut max_width: u64 = 0;
             for (index, field) in class.fields.iter().enumerate() {
-                if field.structural_only {
+                if field.structural_only || field.width == 0 {
                     continue;
                 }
-                let label = rust_ident(field.name.as_deref().unwrap_or("").to_string(), index);
-                let _ = writeln!(lib, "    pub {label}: [u8; 0x{:X}],", field.width);
+                let label_base = field
+                    .name
+                    .as_deref()
+                    .map_or_else(|| format!("field_{index}"), sanitize);
+                let label = format!("{label_base}_{index}");
+                let width = u64::from(field.width).min(size);
+                if width == 0 {
+                    continue;
+                }
+                let _ = writeln!(lib, "    pub {label}: [u8; 0x{width:X}],");
                 written = true;
-                max_width = max_width.max(u64::from(field.width));
+                max_width = max_width.max(width);
             }
             if !written || max_width < size {
                 let _ = writeln!(lib, "    pub _windissect_tail: [u8; 0x{size:X}],");
@@ -539,12 +567,9 @@ fn emit_rust(
                 "    pub const {label}_OFFSET: usize = 0x{:X};",
                 field.offset
             );
-            if let (Some(bit_offset), Some(bit_size)) = (field.bit_offset, field.bit_size) {
-                let mask = if bit_size == 64 {
-                    u64::MAX
-                } else {
-                    ((1u64 << bit_size) - 1) << bit_offset
-                };
+            if let (Some(bit_offset), Some(bit_size)) = (field.bit_offset, field.bit_size)
+                && let Some(mask) = bitfield_mask(bit_offset, bit_size)
+            {
                 let _ = writeln!(lib, "    pub const {label}_MASK: u64 = 0x{mask:X};");
             }
         }
@@ -644,6 +669,36 @@ fn cpp_integer_type(name: &str) -> &'static str {
     }
 }
 
+const fn bitfield_mask(bit_offset: u8, bit_size: u8) -> Option<u64> {
+    if bit_size == 0 || bit_size > 64 || bit_offset >= 64 {
+        return None;
+    }
+    // Widened so offset + size cannot wrap; `as` because From is not const.
+    if bit_offset as u16 + bit_size as u16 > 64 {
+        return None;
+    }
+    let width_mask = if bit_size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bit_size) - 1
+    };
+    Some(width_mask << bit_offset)
+}
+
+fn format_cpp_enum_value(underlying: &str, value: i64) -> String {
+    if underlying == "u64" {
+        return format!("0x{:X}ULL", u64::from_le_bytes(value.to_le_bytes()));
+    }
+    project_enum_value(underlying, value).to_string()
+}
+
+fn format_rust_enum_value(underlying: &str, value: i64) -> String {
+    if underlying == "u64" {
+        return format!("0x{:X}", u64::from_le_bytes(value.to_le_bytes()));
+    }
+    project_enum_value(underlying, value).to_string()
+}
+
 /// Project an enum value into the declared underlying type's representation.
 /// `CodeView` records enumerators with the enum's underlying width and
 /// signedness, so a value may only be representable after wrapping into that
@@ -672,25 +727,127 @@ fn project_enum_value(underlying: &str, value: i64) -> i64 {
     }
 }
 
-/// Render a field name as a Rust identifier, escaping reserved keywords so
-/// the emitted union/struct member compiles as-is.
-fn rust_ident(name: String, index: usize) -> String {
-    const KEYWORDS: &[&str] = &[
-        "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
-        "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
-        "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
-        "use", "where", "while", "async", "await", "dyn",
-    ];
-    let mut sanitized = name;
-    if sanitized.is_empty() {
-        sanitized = format!("field_{index}");
+fn cargo_crate_stem(stem: &str) -> String {
+    let clean = stem
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .trim_matches('-')
+        .to_string();
+    if clean.is_empty() || !clean.as_bytes()[0].is_ascii_alphabetic() {
+        format!("wd-{clean}")
     } else {
-        sanitized = sanitize(&sanitized);
+        clean
     }
-    if KEYWORDS.contains(&sanitized.as_str()) {
-        format!("r#{sanitized}")
-    } else {
-        sanitized
+}
+
+fn sanitize_cpp(value: &str) -> String {
+    let mut out = sanitize(value);
+    if matches!(
+        out.as_str(),
+        "alignas"
+            | "alignof"
+            | "and"
+            | "asm"
+            | "auto"
+            | "bitand"
+            | "bitor"
+            | "bool"
+            | "break"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "compl"
+            | "concept"
+            | "const"
+            | "consteval"
+            | "constexpr"
+            | "constinit"
+            | "const_cast"
+            | "continue"
+            | "co_await"
+            | "co_return"
+            | "co_yield"
+            | "decltype"
+            | "default"
+            | "delete"
+            | "do"
+            | "double"
+            | "dynamic_cast"
+            | "else"
+            | "enum"
+            | "explicit"
+            | "export"
+            | "extern"
+            | "false"
+            | "float"
+            | "for"
+            | "friend"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "nullptr"
+            | "operator"
+            | "or"
+            | "private"
+            | "protected"
+            | "public"
+            | "register"
+            | "reinterpret_cast"
+            | "requires"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "static_assert"
+            | "static_cast"
+            | "struct"
+            | "switch"
+            | "template"
+            | "this"
+            | "thread_local"
+            | "throw"
+            | "true"
+            | "try"
+            | "typedef"
+            | "typeid"
+            | "typename"
+            | "union"
+            | "unsigned"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "wchar_t"
+            | "while"
+            | "xor"
+    ) {
+        out.push('_');
+    }
+    out
+}
+
+fn unique_sanitized_cpp(value: &str, index: usize, used: &mut BTreeSet<String>) -> String {
+    let base = sanitize_cpp(value);
+    if used.insert(base.clone()) {
+        return base;
+    }
+
+    let mut ordinal = index;
+    loop {
+        let candidate = format!("{base}__windissect_{ordinal}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        ordinal += 1;
     }
 }
 

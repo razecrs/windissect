@@ -183,15 +183,16 @@ fn collect_vtables(
             continue;
         };
         let rva = value_u32(table, "rva").unwrap_or(0);
-        let object_offset = table
-            .get("object_offset")
-            .and_then(Value::as_i64)
-            .or_else(|| {
-                table
-                    .get("rtti")
-                    .and_then(|rtti| rtti.get("object_offset"))
-                    .and_then(Value::as_i64)
-            });
+        // Only PDB TPI vtables record `object_offset` on their VtableSlot claims;
+        // RTTI tables carry `rtti.object_offset` metadata while their slot claims
+        // have `table_object_offset: None`.
+        let object_offset = table.get("object_offset").and_then(Value::as_i64);
+        let display_object_offset = object_offset.or_else(|| {
+            table
+                .get("rtti")
+                .and_then(|rtti| rtti.get("object_offset"))
+                .and_then(Value::as_i64)
+        });
         let mut slots = Vec::new();
         for entry in table
             .get("entries")
@@ -243,13 +244,17 @@ fn collect_vtables(
             .vtables
             .push(SemanticVtable {
                 rva,
-                object_offset,
+                object_offset: display_object_offset,
                 status,
                 slots,
             });
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "projects a class's verified size, fields, bases, and vtables in one pass"
+)]
 fn build_class(
     qualified_name: String,
     builder: ClassBuilder,
@@ -284,31 +289,63 @@ fn build_class(
     for ((offset, width, bit_offset, bit_size, name, structural_only), observations) in
         builder.fields
     {
-        let type_names: BTreeSet<String> = observations
+        let proven_type_names: BTreeSet<String> = observations
+            .iter()
+            .filter(|(_, _, proven)| *proven)
+            .filter_map(|(type_name, _, _)| type_name.clone())
+            .collect();
+        let candidate_type_names: BTreeSet<String> = observations
             .iter()
             .filter_map(|(type_name, _, _)| type_name.clone())
             .collect();
         let any_proven = observations.iter().any(|(_, _, proven)| *proven);
-        let status = if any_proven && width > 0 && type_names.len() <= 1 {
-            SemanticStatus::Verified
-        } else if type_names.len() > 1 {
+        let (status, type_name, claim_ids) = if any_proven && width > 0 {
+            if proven_type_names.len() > 1 {
+                diagnostics.push(format!(
+                    "{qualified_name}+0x{offset:X}: conflicting proven field types {proven_type_names:?}"
+                ));
+                (
+                    SemanticStatus::Withheld,
+                    None,
+                    observations.into_iter().map(|(_, id, _)| id).collect(),
+                )
+            } else {
+                let proven_ids = observations
+                    .into_iter()
+                    .filter_map(|(_, id, proven)| proven.then_some(id))
+                    .collect();
+                (
+                    SemanticStatus::Verified,
+                    proven_type_names.first().cloned(),
+                    proven_ids,
+                )
+            }
+        } else if candidate_type_names.len() > 1 {
             diagnostics.push(format!(
-                "{qualified_name}+0x{offset:X}: conflicting field types {type_names:?}"
+                "{qualified_name}+0x{offset:X}: conflicting field types {candidate_type_names:?}"
             ));
-            SemanticStatus::Withheld
+            (
+                SemanticStatus::Withheld,
+                None,
+                observations.into_iter().map(|(_, id, _)| id).collect(),
+            )
         } else {
-            SemanticStatus::Candidate
+            (
+                SemanticStatus::Candidate,
+                candidate_type_names.first().cloned(),
+                observations.into_iter().map(|(_, id, _)| id).collect(),
+            )
         };
         fields.push(SemanticField {
             name,
             offset,
             width,
-            type_name: type_names.first().cloned(),
+            type_name,
             bit_offset,
             bit_size,
             structural_only,
             status,
-            claim_ids: observations.into_iter().map(|(_, id, _)| id).collect(),
+            claim_ids,
         });
     }
 
@@ -316,7 +353,7 @@ fn build_class(
     let status = if size_status == SemanticStatus::Verified
         && fields
             .iter()
-            .all(|field| field.status != SemanticStatus::Withheld)
+            .all(|field| field.status == SemanticStatus::Verified)
         && bases
             .iter()
             .all(|base| base.status == SemanticStatus::Verified)
@@ -399,6 +436,10 @@ struct ManualField {
     offset: u64,
     width: u32,
     name: Option<String>,
+    #[expect(
+        dead_code,
+        reason = "a confidence label is an assertion, not a checked derivation, so it is never read"
+    )]
     confidence: String,
     evidence_rva: Option<u32>,
     evidence_rvas: Option<Vec<u32>>,
@@ -439,10 +480,7 @@ fn validate_manual_identity(db: &Database, identity: &ManualBinaryIdentity) -> a
         "manual corpus machine mismatch"
     );
     anyhow::ensure!(
-        db.binary
-            .sha256
-            .as_deref()
-            .is_some_and(|hash| hash.eq_ignore_ascii_case(&identity.sha256)),
+        crate::model::same_sha256_hex(db.binary.sha256.as_deref(), &identity.sha256),
         "manual corpus binary SHA-256 mismatch"
     );
     Ok(())
@@ -499,7 +537,7 @@ fn import_layout_size(db: &mut Database, rule_id: &str, proof_id: &str, layout: 
             size,
         },
         status: ClaimStatus::Observed,
-        usability: Usability::Verified,
+        usability: Usability::MetadataOnly,
         evidence_ids: vec![evidence_id],
         proof_id: Some(proof_id.to_string()),
     });
@@ -513,7 +551,6 @@ fn import_manual_field(
     index: usize,
     field: ManualField,
 ) {
-    let certain = field.confidence == "certain";
     let evidence_rvas = field
         .evidence_rvas
         .clone()
@@ -553,11 +590,7 @@ fn import_manual_field(
             access: "manual-layout".into(),
         },
         status: ClaimStatus::Observed,
-        usability: if certain {
-            Usability::Verified
-        } else {
-            Usability::MetadataOnly
-        },
+        usability: Usability::MetadataOnly,
         evidence_ids: vec![evidence_id],
         proof_id: Some(proof_id.to_string()),
     });

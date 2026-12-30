@@ -345,6 +345,7 @@ fn recover_vtable_structure_proofs(db: &mut Database) -> usize {
         .filter(|proof| {
             proof.rule_id == "msvc.pe-vftable-slot"
                 && proof.passed
+                && !proof.obligations.is_empty()
                 && proof
                     .obligations
                     .iter()
@@ -352,9 +353,26 @@ fn recover_vtable_structure_proofs(db: &mut Database) -> usize {
         })
         .map(|proof| proof.id.as_str())
         .collect();
+    let non_icf_conflicted: BTreeSet<&str> = db
+        .conflicts
+        .iter()
+        .filter(|conflict| {
+            !conflict.resolved
+                && !conflict
+                    .reason
+                    .starts_with("ICF aliases disagree on ABI signature")
+        })
+        .flat_map(|conflict| conflict.claim_ids.iter().map(String::as_str))
+        .collect();
     let mut structural_claim_ids = BTreeSet::new();
     let mut changed = 0;
     for claim in &mut db.claims {
+        if claim.status == ClaimStatus::Rejected
+            || claim.status == ClaimStatus::Candidate
+            || non_icf_conflicted.contains(claim.id.as_str())
+        {
+            continue;
+        }
         let ClaimSubject::VtableSlot { owner, .. } = &mut claim.subject else {
             continue;
         };
@@ -1108,19 +1126,25 @@ fn vtable_semantic_owners(
             continue;
         };
         let mut owners = BTreeSet::new();
-        if let Some(owner) = crate::rtti::vftable_owner_name(demangled) {
-            owners.insert(owner.to_string());
+        let owner = crate::rtti::vftable_owner_name(demangled);
+        let derived = crate::rtti::vftable_derived_name(demangled);
+        if let Some(subobject_owner) = owner {
+            owners.insert(subobject_owner.to_string());
+            if let Some(ancestors) = base_ancestors.get(subobject_owner) {
+                owners.extend(ancestors.iter().cloned());
+            }
         }
-        if let Some(derived) = crate::rtti::vftable_derived_name(demangled) {
-            owners.insert(derived.to_string());
+        if let Some(derived_name) = derived {
+            owners.insert(derived_name.to_string());
+            // Primary vftable carries slots of the derived class and its primary
+            // base chain; secondary `{for Base}` tables only walk `owner`'s chain
+            // above so sibling base tables stay isolated.
+            if (owner.is_none() || owner == Some(derived_name))
+                && let Some(ancestors) = base_ancestors.get(derived_name)
+            {
+                owners.extend(ancestors.iter().cloned());
+            }
         }
-        let inherited: Vec<_> = owners
-            .iter()
-            .filter_map(|owner| base_ancestors.get(owner))
-            .flatten()
-            .cloned()
-            .collect();
-        owners.extend(inherited);
         tables.entry(rva).or_default().extend(owners);
     }
     tables
@@ -1427,13 +1451,32 @@ fn canonical_parameter(parameter: &str) -> String {
 }
 
 fn normalize_abi_aliases(value: &str) -> String {
-    value
-        .replace("LPCWSTR", "const unsigned short*")
-        .replace("HRESULT", "long")
-        .replace("ULONG", "unsigned long")
-        .replace("DWORD", "unsigned long")
-        .replace("UINT", "unsigned int")
-        .replace("WCHAR", "unsigned short")
+    let mut out = String::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &value[start..i];
+            let replacement = match ident {
+                "LPCWSTR" => "const unsigned short*",
+                "HRESULT" => "long",
+                "ULONG" | "DWORD" => "unsigned long",
+                "UINT" => "unsigned int",
+                "WCHAR" => "unsigned short",
+                _ => ident,
+            };
+            out.push_str(replacement);
+        } else {
+            let ch = value[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn strip_default_argument(parameter: &str) -> &str {
@@ -1876,6 +1919,7 @@ mod tests {
             is_code: true,
             forwarder: None,
             body_hash: String::new(),
+            shape_hash: String::new(),
             exported: false,
             library: false,
             kind: Kind::Method,
@@ -2051,6 +2095,7 @@ mod tests {
                     data_reference: None,
                 }],
                 cfg_edges: Vec::new(),
+                spilled: None,
             }],
             ..Database::default()
         };

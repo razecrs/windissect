@@ -22,99 +22,89 @@ pub fn generate_all(db: Option<&Database>, out_dir: &Path) -> Result<()> {
 fn generate_codebase_md(path: &Path) -> Result<()> {
     let content = r"# Codebase Architecture
 
-Overview of the Windissect PE/PDB extraction pipeline and module structure.
+Overview of the Windissect PE/PDB/WinRT/Electron dissection pipeline and its module structure.
+
+## Pipeline Overview
+
+1. **CLI & configuration** (`main.rs`, `cli_schema.rs`, `settings.rs`, `selfupdate.rs`, `file_access.rs`): parses commands with `clap`, exposes a machine-readable command schema for the GUI/TUI, loads shared settings, checks GitHub Releases for updates, and diagnoses locked files on Windows.
+2. **PE, PDB & WinRT extraction** (`extract.rs`, `pdbsym.rs`, `pdbtype.rs`, `demangle.rs`, `typeparse.rs`, `descent.rs`, `winmd.rs`, `strings.rs`, `model.rs`): parses PE binaries and matching PDBs, demangles MSVC declarations into structured signatures, discovers functions without unwind metadata, reads `.winmd` metadata, discovers strings, and populates the target-independent IR (`Database`).
+3. **Disassembly, streaming & proof recovery** (`enrich.rs`, `stream.rs`, `rtti.rs`, `layoutinfer.rs`, `reflection.rs`, `prefix_base.rs`, `prove_member_call.rs`, `syscalls.rs`, `refine.rs`, `pgressive.rs`): decodes x86/x64 instruction streams and CFGs (optionally spilled to disk via `ram`, `disk`, or `hybrid` streaming), recovers MSVC vftables, member offsets, bitfields, allocation sizes, syscall tables, template base prefixes, and proof-gated claims.
+4. **Semantic projection & validation** (`semantic.rs`, `semantic_emit.rs`, `semantic_probe.rs`, `semantic_score.rs`, `semantic_validate.rs`, `recovery_plan.rs`, `oracle.rs`, `evidencepack.rs`): projects verified/candidate classes and enums, supports opt-in runtime probing and manual oracle imports, compiles emitted semantic headers to round-trip validate them, scores precision, and tracks remaining recovery gaps.
+5. **Emitters & projections** (`emit.rs`, `emit_asm.rs`, `emit_evidence.rs`, `emit_rust.rs`, `emit_syms.rs`, `emit_winrt.rs`, `decompile.rs`, `docs.rs`, `rewindows.rs`): generates C++ headers, Rust FFI crates, plain C23 symbol tables, WinRT IID/vtable headers, annotated disassembly, separated verified/candidate evidence, optional external decompiler output, documentation, and deterministic split ReWindows text trees.
+6. **Corpus, history, diffing & quality gates** (`archive.rs`, `diff.rs`, `history.rs`, `scorecard.rs`, `verify.rs`, `hex.rs`): builds dependency graphs, PDB symbol-server queries, manifests, build-history catalogs, IR diffs, coverage scorecards (verifying `analysis-manifest.json` binary hashes), and structural IR verification.
+7. **Electron inspection** (`electron.rs`, `electron_js.rs`, `asar.rs`): inspects Electron host binaries, `.asar` archives (with integrity verification and safe unpacking), loader `index.js`, APIs, and IPC channels.
 
 ## Modules
 
-| Module | Description | Entrypoints |
+| Module | Group | Description |
 |---|---|---|
-| [`main.rs`](../src/main.rs) | CLI entrypoint (`extract`, `emit-cpp`, `emit-headers`, `emit-rust`, `classes`, `verify`, `doc`). | `main()` |
-| [`extract.rs`](../src/extract.rs) | PE export reader (`goblin`) and PDB GUID extractor. | `from_pe()` |
-| [`pdbsym.rs`](../src/pdbsym.rs) | PDB symbol iterator (`pdb` crate) for internal functions. | `read()` |
-| [`demangle.rs`](../src/demangle.rs) | MSVC demangler (`msvc-demangler`) and function classifier. | `demangle()`, `parse_decl()`, `classify()` |
-| [`typeparse.rs`](../src/typeparse.rs) | C++ type parser (builtins, pointers, templates, function pointers). | `parse()`, `type_text()` |
-| [`model.rs`](../src/model.rs) | IR data models (`Symbol`, `Signature`, `Database`). | `Database`, `Symbol` |
-| [`emit.rs`](../src/emit.rs) | C++ header generator. | `cpp_class()`, `emit_all_headers()` |
-| [`emit_rust.rs`](../src/emit_rust.rs) | Rust FFI bindings crate generator. | `generate_crate()` |
-| [`verify.rs`](../src/verify.rs) | IR validation suite. | `run()` |
-| [`docs.rs`](../src/docs.rs) | Documentation generator. | `generate_all()` |
-
----
-
-## Detailed Module Overview
-
-### 1. `main.rs`
-Handles CLI arguments using `clap` and dispatches subcommands (`extract`, `verify`, `emit-headers`, `emit-rust`, etc.).
-
-### 2. `extract.rs` & `pdbsym.rs`
-Parses PE exports using `goblin` and merges identity-matched public and private functions from Microsoft PDBs.
-
-### 3. `demangle.rs` & `typeparse.rs`
-Demangles MSVC symbols and parses C++ function declarations into structured types (return type, class, method name, parameters, calling convention).
-
-### 4. `model.rs`
-Defines the serialized IR (`ir/symbols.json`).
-
-### 5. `emit.rs` & `emit_rust.rs`
-Generates C++ headers and a target-specific buildable Rust FFI crate.
-
-### 6. `verify.rs`
-Validates that generated IR matches schema rules and ground-truth method signatures.
+| [`main.rs`](../src/main.rs) | CLI | CLI entrypoint, command dispatch, `extract_streamed`, `analyze`, and IR serialization. |
+| [`cli_schema.rs`](../src/cli_schema.rs) | CLI | `windissect commands --json`: clap-derived CLI schema for GUI/TUI integration. |
+| [`settings.rs`](../src/settings.rs) | CLI | Shared settings file used by CLI, TUI, GUI, and fleet driver. |
+| [`selfupdate.rs`](../src/selfupdate.rs) | CLI | Release update checks, SHA-256 verification, in-place `update`, and `rollback`. |
+| [`file_access.rs`](../src/file_access.rs) | CLI | File-access preflight with Windows locking-process diagnostics. |
+| [`extract.rs`](../src/extract.rs) | Extraction | PE export/unwind/GuardCF/SafeSEH reader (`goblin`) and PDB GUID extractor. |
+| [`pdbsym.rs`](../src/pdbsym.rs) | Extraction | PDB symbol iterator (`pdb` crate) for public/private internal functions and streams. |
+| [`pdbtype.rs`](../src/pdbtype.rs) | Extraction | PDB TPI extraction for classes, fields, bases, enums, and virtual slots. |
+| [`demangle.rs`](../src/demangle.rs) | Extraction | MSVC demangler (`msvc-demangler`), declaration parser, and function classifier. |
+| [`typeparse.rs`](../src/typeparse.rs) | Extraction | C++ type parser (builtins, pointers, templates, function pointers). |
+| [`descent.rs`](../src/descent.rs) | Extraction | Recursive-descent function discovery for images without unwind metadata. |
+| [`winmd.rs`](../src/winmd.rs) | Extraction | Windows metadata (`.winmd`) extraction. |
+| [`strings.rs`](../src/strings.rs) | Extraction | Fast ASCII and UTF-16LE string discovery with PE RVA mapping. |
+| [`model.rs`](../src/model.rs) | IR | Target-independent IR data models (`Database`, `Symbol`, `FunctionAnalysis`, proof graph, semantic model). |
+| [`enrich.rs`](../src/enrich.rs) | Recovery | Parallel disassembly (`iced-x86`), reloc-normalized body/shape hashing, CFG, call graph, and imports. |
+| [`stream.rs`](../src/stream.rs) | Recovery | `ram` / `disk` / `hybrid` instruction stream storage and pre-rendered JSON spilling. |
+| [`rtti.rs`](../src/rtti.rs) | Recovery | PE-native MSVC vftable recovery for stripped public PDBs. |
+| [`layoutinfer.rs`](../src/layoutinfer.rs) | Recovery | Conservative x64 `this`-dataflow observations, bitfields, and allocation-size proofs. |
+| [`reflection.rs`](../src/reflection.rs) | Recovery | Reflection system metadata recovery. |
+| [`prefix_base.rs`](../src/prefix_base.rs) | Recovery | Vftable-prefix evidence for template-named base classes. |
+| [`prove_member_call.rs`](../src/prove_member_call.rs) | Recovery | Forward dataflow proving `this`-member offset and indirect vtable slot calls. |
+| [`syscalls.rs`](../src/syscalls.rs) | Recovery | System service table extraction and stub-based proof verification. |
+| [`refine.rs`](../src/refine.rs) | Recovery | Evidence-gated refinement rules, PDB callable proofs, and reference candidate imports. |
+| [`pgressive.rs`](../src/pgressive.rs) | Recovery | Exhaustive, evidence-preserving PE/PDB inventory mode (honors `--stream`). |
+| [`semantic.rs`](../src/semantic.rs) | Semantic | Proof-gated semantic projection and constraint aggregation. |
+| [`semantic_emit.rs`](../src/semantic_emit.rs) | Semantic | Separate verified and candidate semantic output emitters. |
+| [`semantic_probe.rs`](../src/semantic_probe.rs) | Semantic | Exact-build, opt-in semantic runtime probe runner and importer. |
+| [`semantic_score.rs`](../src/semantic_score.rs) | Semantic | Deterministic scoring of proof-gated semantic facts against an oracle. |
+| [`semantic_validate.rs`](../src/semantic_validate.rs) | Semantic | Compiler round-trip validation for emitted semantic headers. |
+| [`recovery_plan.rs`](../src/recovery_plan.rs) | Semantic | Inventory of semantic and ABI gaps left by refinement. |
+| [`oracle.rs`](../src/oracle.rs) | Semantic | Normalized imports of optional observations from manual tools (IDA, radare2). |
+| [`evidencepack.rs`](../src/evidencepack.rs) | Semantic | Versioned manual evidence corpora that gate automated recovery rules. |
+| [`emit.rs`](../src/emit.rs) | Emitters | C++ class header generator. |
+| [`emit_asm.rs`](../src/emit_asm.rs) | Emitters | Annotated native-syntax disassembly fallback emitter. |
+| [`emit_evidence.rs`](../src/emit_evidence.rs) | Emitters | Separated verified-claims and evidence-only candidate output emitter. |
+| [`emit_rust.rs`](../src/emit_rust.rs) | Emitters | Modular Rust FFI bindings crate generator. |
+| [`emit_syms.rs`](../src/emit_syms.rs) | Emitters | Plain C23 symbol table emitter (mangled name to RVA). |
+| [`emit_winrt.rs`](../src/emit_winrt.rs) | Emitters | C header emitter for WinRT interface IIDs and ABI vtable slots. |
+| [`decompile.rs`](../src/decompile.rs) | Emitters | Optional external decompiler adapter (candidate pseudocode only). |
+| [`docs.rs`](../src/docs.rs) | Emitters | Categorized codebase architecture and API reference generator. |
+| [`rewindows.rs`](../src/rewindows.rs) | Emitters | Deterministic split/join text representation of an IR for version control. |
+| [`archive.rs`](../src/archive.rs) | Corpus | Dependency graphs, symbol-server URL queries, manifests, and history catalogs. |
+| [`diff.rs`](../src/diff.rs) | Corpus | Stable structural diff between two IR databases and atomic file writing. |
+| [`history.rs`](../src/history.rs) | Corpus | Per-target, per-build IR archive and adjacent-build change reports. |
+| [`scorecard.rs`](../src/scorecard.rs) | Quality | Coverage scorecard across modules with `analysis-manifest.json` SHA-256 gating. |
+| [`verify.rs`](../src/verify.rs) | Quality | IR structural invariants and ground-truth spot checks. |
+| [`hex.rs`](../src/hex.rs) | Utility | Upper/lower hexadecimal byte encoding helpers. |
+| [`electron.rs`](../src/electron.rs) | Electron | Electron app inspection orchestrator (binaries, `.asar`, loader, IPC). |
+| [`electron_js.rs`](../src/electron_js.rs) | Electron | Zero-copy JavaScript lexer and Electron loader/API/IPC analyzer. |
+| [`asar.rs`](../src/asar.rs) | Electron | Electron `.asar` archive parser, integrity verifier, and safe unpacker. |
 ";
     fs::write(path, content)?;
     Ok(())
 }
 
 fn classify_category(class: &str) -> &'static str {
-    if class.contains("Layout") {
-        "Layout Managers"
-    } else if class.contains("Provider")
-        || class.contains("Accessible")
-        || class.contains("Proxy")
-        || class.contains("Uia")
-    {
-        "Accessibility & UIA Providers"
-    } else if class.contains("Parser")
-        || class.contains("Xml")
-        || class.contains("Sheet")
-        || class.contains("ByteCode")
-    {
-        "XML & Parsing Engine"
-    } else if class.contains("Animation") || class.contains("PVL") {
-        "Animation & PVL"
-    } else if class.contains("Button")
-        || class.contains("Edit")
-        || class.contains("Text")
-        || class.contains("Progress")
-        || class.contains("Bar")
-        || class.contains("Select")
-        || class.contains("List")
-        || class.contains("View")
-        || class.contains("Combobox")
-    {
-        "Controls & Widgets"
-    } else if class.contains("Behavior") {
-        "Behaviors & Policies"
-    } else if class.contains("Value")
-        || class.contains("Font")
-        || class.contains("Color")
-        || class.contains("Expression")
-        || class.contains("UID")
-    {
-        "Values & Data Types"
-    } else if class.contains("Element") || class.contains("HWND") || class.contains("ClassInfo") {
-        "Core & Base Elements"
-    } else if class.contains("Macro")
-        || class.contains("Page")
-        || class.contains("Repeater")
-        || class.contains("Viewer")
-        || class.contains("Dialog")
-        || class.contains("Expand")
-        || class.contains("XBaby")
-    {
-        "Containers & Composites"
-    } else {
-        "Utilities & Helpers"
+    match crate::emit::category_dir(class) {
+        "layouts" => "Layout Managers",
+        "accessibility" => "Accessibility & UIA Providers",
+        "parsing" => "XML & Parsing Engine",
+        "animation" => "Animation & PVL",
+        "controls" => "Controls & Widgets",
+        "behaviors" => "Behaviors & Policies",
+        "values" => "Values & Data Types",
+        "core" => "Core & Base Elements",
+        "containers" => "Containers & Composites",
+        _ => "Utilities & Helpers",
     }
 }
 

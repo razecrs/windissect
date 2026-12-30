@@ -17,6 +17,9 @@ pub struct DiffReport {
     pub added: Vec<SymbolState>,
     pub removed: Vec<SymbolState>,
     pub modified: Vec<SymbolChange>,
+    /// Reasons the counts may show changes the binary does not have.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +30,9 @@ pub struct BuildRef {
     pub pdb_age: Option<u32>,
     pub machine: Option<String>,
     pub image_base: Option<u64>,
+    /// The analysis revision that produced this side (`model::ANALYSIS_REVISION`).
+    #[serde(default)]
+    pub analysis: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -40,6 +46,10 @@ pub struct DiffSummary {
     pub implementation_changes: usize,
     pub call_graph_changes: usize,
     pub import_changes: usize,
+    /// Symbols whose address changed and nothing else. A new build moves most of them, so
+    /// they are counted here rather than in `modified`.
+    #[serde(default)]
+    pub moved: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +121,7 @@ pub fn compare(old: &Database, new: &Database) -> DiffReport {
         .filter_map(|id| old_map.get(id).cloned())
         .collect();
     let mut modified = Vec::new();
+    let mut moved = 0usize;
 
     for id in old_ids.intersection(&new_ids) {
         let before = &old_map[id];
@@ -130,16 +141,18 @@ pub fn compare(old: &Database, new: &Database) -> DiffReport {
             ordinal: Changed::new(before.ordinal != after.ordinal),
             rva: Changed::new(before.rva != after.rva),
         };
-        if flags.signature.get()
+        let changed = flags.signature.get()
             || flags.implementation.get()
             || flags.calls.get()
             || flags.imports.get()
             || flags.size.get()
             || flags.kind.get()
             || flags.export_status.get()
-            || flags.ordinal.get()
-            || flags.rva.get()
-        {
+            || flags.ordinal.get();
+        if !changed && flags.rva.get() {
+            moved += 1;
+        }
+        if changed {
             modified.push(SymbolChange {
                 id: id.clone(),
                 flags,
@@ -162,7 +175,16 @@ pub fn compare(old: &Database, new: &Database) -> DiffReport {
             .count(),
         call_graph_changes: modified.iter().filter(|c| c.flags.calls.get()).count(),
         import_changes: modified.iter().filter(|c| c.flags.imports.get()).count(),
+        moved,
     };
+
+    let mut warnings = Vec::new();
+    if old.analysis != new.analysis {
+        warnings.push(format!(
+            "the two IRs come from different analysis revisions ({} and {}); re-analyse the older build before trusting implementation changes",
+            old.analysis, new.analysis
+        ));
+    }
 
     DiffReport {
         schema: 1,
@@ -173,6 +195,7 @@ pub fn compare(old: &Database, new: &Database) -> DiffReport {
         added,
         removed,
         modified,
+        warnings,
     }
 }
 
@@ -257,6 +280,7 @@ fn build_ref(db: &Database) -> BuildRef {
         pdb_age,
         machine: db.binary.machine.clone(),
         image_base: db.binary.image_base,
+        analysis: db.analysis,
     }
 }
 
@@ -271,7 +295,7 @@ pub fn write_markdown(report: &DiffReport, path: &Path) -> Result<()> {
 pub fn markdown(report: &DiffReport) -> String {
     let s = &report.summary;
     let mut out = format!(
-        "# {} changes\n\nFrom `{}` to `{}`.\n\n| Metric | Count |\n|---|---:|\n| Added | {} |\n| Removed | {} |\n| Modified | {} |\n| Signature changes | {} |\n| Implementation changes | {} |\n| Call graph changes | {} |\n| Import changes | {} |\n",
+        "# {} changes\n\nFrom `{}` to `{}`.\n\n| Metric | Count |\n|---|---:|\n| Added | {} |\n| Removed | {} |\n| Modified | {} |\n| Signature changes | {} |\n| Implementation changes | {} |\n| Call graph changes | {} |\n| Import changes | {} |\n| Moved only (address) | {} |\n",
         report.target,
         build_label(&report.from),
         build_label(&report.to),
@@ -281,8 +305,12 @@ pub fn markdown(report: &DiffReport) -> String {
         s.signature_changes,
         s.implementation_changes,
         s.call_graph_changes,
-        s.import_changes
+        s.import_changes,
+        s.moved
     );
+    for warning in &report.warnings {
+        let _ = writeln!(out, "\n> Warning: {warning}.");
+    }
     section(&mut out, "Added", report.added.iter().map(display_name));
     section(&mut out, "Removed", report.removed.iter().map(display_name));
     if !report.modified.is_empty() {
@@ -384,6 +412,7 @@ mod tests {
             is_code: true,
             forwarder: None,
             body_hash: hash.into(),
+            shape_hash: String::new(),
             exported: true,
             library: false,
             kind: Kind::CFunc,
@@ -417,6 +446,43 @@ mod tests {
         assert_eq!(report.summary.modified, 1);
         assert_eq!(report.summary.implementation_changes, 1);
         assert_eq!(report.summary.call_graph_changes, 1);
+    }
+
+    #[test]
+    fn a_symbol_that_only_moved_is_not_modified() {
+        let old_sym = symbol("kept", "aaa", &["callee"]);
+        let mut new_sym = old_sym.clone();
+        new_sym.rva += 0x40;
+        new_sym.vaddr += 0x40;
+        let mut old = Database::default();
+        old.binary.file = "demo.dll".into();
+        old.symbols = vec![old_sym];
+        let mut new = old.clone();
+        new.symbols = vec![new_sym];
+
+        let report = compare(&old, &new);
+        assert_eq!(report.summary.modified, 0);
+        assert_eq!(report.summary.moved, 1);
+        assert!(markdown(&report).contains("| Moved only (address) | 1 |"));
+    }
+
+    #[test]
+    fn irs_from_different_analysis_revisions_are_flagged() {
+        let mut old = Database::default();
+        old.binary.file = "demo.dll".into();
+        let mut new = old.clone();
+        assert_eq!(compare(&old, &new).warnings.len(), 0);
+
+        old.analysis = 1;
+        new.analysis = 2;
+        let report = compare(&old, &new);
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!((report.from.analysis, report.to.analysis), (1, 2));
+        assert!(
+            markdown(&report).contains(
+                "> Warning: the two IRs come from different analysis revisions (1 and 2)"
+            )
+        );
     }
 
     #[test]

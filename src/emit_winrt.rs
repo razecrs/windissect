@@ -419,6 +419,11 @@ pub fn emit_winrt(dbs: &[Database], wanted: &[String], name: &str, out_dir: &Pat
                 continue;
             }
             if let Some(q) = record["qualified_name"].as_str() {
+                if let Some((previous, _)) = index.get(q)
+                    && *previous != record
+                {
+                    bail!("conflicting WinRT definitions for {q}; select one metadata revision");
+                }
                 index.insert(q, (record, source));
             }
         }

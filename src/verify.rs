@@ -1,6 +1,8 @@
 //! Validate the IR: structural invariants plus ground-truth spot checks.
 
-use crate::model::{ClaimSubject, Database, Kind, Type};
+use crate::model::{ClaimSubject, Database};
+#[cfg(test)]
+use crate::model::{Kind, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Report {
@@ -40,18 +42,16 @@ impl Report {
     }
 }
 
-pub fn run_profile(db: &Database, profile: Option<&str>) -> bool {
+pub fn run(db: &Database) -> bool {
     let mut r = Report::new();
     check_identity(db, &mut r);
     check_proof_graph(db, &mut r);
+    check_semantic_model(db, &mut r);
     check_recovery_jobs(db, &mut r);
     check_member_offsets(db, &mut r);
     check_vftables(db, &mut r);
     check_symbols(db, &mut r);
     check_electron(db, &mut r);
-    if profile == Some("dui70") {
-        check_dui70(db, &mut r);
-    }
     r.print();
     r.ok()
 }
@@ -130,16 +130,86 @@ fn check_recovery_jobs(db: &Database, r: &mut Report) {
 }
 
 fn vtable_owner_matches_job(db: &Database, owner: &str, job_class: &str) -> bool {
-    owner == job_class
-        || db.claims.iter().any(|claim| {
-            db.claim_is_proven(claim)
-                && matches!(
-                    &claim.subject,
-                    ClaimSubject::Base { derived, base, .. }
-                        if (derived == owner && base == job_class)
-                            || (derived == job_class && base == owner)
-                )
-        })
+    if owner == job_class {
+        return true;
+    }
+    let proven = db.proven_claim_ids();
+    let mut edges: Vec<(&str, &str)> = Vec::new();
+    for claim in &db.claims {
+        if !proven.contains(claim.id.as_str()) {
+            continue;
+        }
+        if let ClaimSubject::Base { derived, base, .. } = &claim.subject {
+            edges.push((derived.as_str(), base.as_str()));
+        }
+    }
+    // Check both directions along proven base edges: a vtable slot owned by a
+    // derived class satisfies a base job, and a base-subobject vtable can belong
+    // to a derived job.
+    has_proven_path(&edges, owner, job_class) || has_proven_path(&edges, job_class, owner)
+}
+
+fn has_proven_path(edges: &[(&str, &str)], start: &str, goal: &str) -> bool {
+    let mut visited = BTreeSet::from([start]);
+    let mut stack = vec![start];
+    while let Some(cur) = stack.pop() {
+        for &(derived, base) in edges {
+            if derived == cur {
+                if base == goal {
+                    return true;
+                }
+                if visited.insert(base) {
+                    stack.push(base);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_semantic_model(db: &Database, r: &mut Report) {
+    use crate::model::SemanticStatus;
+    if db.semantic.classes.is_empty() && db.semantic.enums.is_empty() {
+        return;
+    }
+    let proven = db.proven_claim_ids();
+    let has_proven =
+        |ids: &[String]| !ids.is_empty() && ids.iter().any(|id| proven.contains(id.as_str()));
+    let mut invalid = 0usize;
+    for class in &db.semantic.classes {
+        if class.status == SemanticStatus::Verified && !has_proven(&class.claim_ids) {
+            invalid += 1;
+        }
+        for field in &class.fields {
+            if field.status == SemanticStatus::Verified && !has_proven(&field.claim_ids) {
+                invalid += 1;
+            }
+        }
+        for base in &class.bases {
+            if base.status == SemanticStatus::Verified && !has_proven(&base.claim_ids) {
+                invalid += 1;
+            }
+        }
+        for table in &class.vtables {
+            for slot in &table.slots {
+                if slot.status == SemanticStatus::Verified && !has_proven(&slot.claim_ids) {
+                    invalid += 1;
+                }
+            }
+        }
+    }
+    for item in &db.semantic.enums {
+        for value in &item.values {
+            if value.status == SemanticStatus::Verified && !has_proven(&value.claim_ids) {
+                invalid += 1;
+            }
+        }
+    }
+    r.check(
+        "semantic verified projection is proof-backed",
+        invalid == 0,
+        format!("{invalid} unbacked verified semantic entries"),
+    );
 }
 
 fn check_identity(db: &Database, r: &mut Report) {
@@ -177,9 +247,7 @@ fn binary_identity_anchor(db: &Database) -> Option<&'static str> {
     db.binary
         .sha256
         .as_deref()
-        .is_some_and(|value| {
-            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        .is_some_and(crate::model::is_valid_sha256_hex)
         .then_some("binary SHA-256")
 }
 
@@ -223,10 +291,11 @@ fn check_proof_graph(db: &Database, r: &mut Report) {
         .iter()
         .filter(|proof| {
             proof.passed
-                != proof
-                    .obligations
-                    .iter()
-                    .all(|obligation| obligation.satisfied)
+                != (!proof.obligations.is_empty()
+                    && proof
+                        .obligations
+                        .iter()
+                        .all(|obligation| obligation.satisfied))
         })
         .count();
     let invalid_verified_claims = db
@@ -400,7 +469,7 @@ fn check_symbols(db: &Database, r: &mut Report) {
                 status == "unavailable-no-pdb"
                     || (status == "recovered" && (!db.classes.is_empty() || db.electron.is_some()))
             })
-        && (db.binary.sha256.is_some() || db.binary.pdb_guid.is_some());
+        && binary_identity_anchor(db).is_some();
     r.check(
         "symbol inventory is accounted for",
         !db.symbols.is_empty() || empty_accounted_for,
@@ -505,6 +574,10 @@ fn check_electron(db: &Database, r: &mut Report) {
     );
 }
 
+/// Golden facts about one exact dui70.dll and its PDB, as a regression test of the
+/// signature parser (`dui70_golden` below runs it). Not part of `verify`: the product
+/// checks invariants that hold for every binary.
+#[cfg(test)]
 fn check_dui70(db: &Database, r: &mut Report) {
     let find = |method: &str| -> Vec<&crate::model::Symbol> {
         db.symbols
@@ -582,7 +655,20 @@ fn check_dui70(db: &Database, r: &mut Report) {
 
 #[cfg(test)]
 mod identity_tests {
-    use super::{binary_identity_anchor, run_profile};
+    use super::{Report, binary_identity_anchor, check_dui70, run as run_profile};
+
+    /// Set `WINDISSECT_DUI70_IR` to an IR of dui70.dll extracted with its PDB.
+    #[test]
+    #[ignore = "needs a dui70 IR"]
+    fn dui70_golden() {
+        let path = std::env::var("WINDISSECT_DUI70_IR").unwrap();
+        let db: crate::model::Database =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut report = Report::new();
+        check_dui70(&db, &mut report);
+        report.print();
+        assert!(report.ok());
+    }
     use crate::model::{
         Confidence, Coverage, Database, Kind, Provenance, SCHEMA_VERSION, Signature, Symbol,
     };
@@ -621,6 +707,7 @@ mod identity_tests {
             is_code: true,
             forwarder: None,
             body_hash: String::new(),
+            shape_hash: String::new(),
             exported: true,
             library: false,
             kind: Kind::CFunc,
@@ -632,6 +719,6 @@ mod identity_tests {
             calls: vec![],
             imports: vec![],
         });
-        assert!(!run_profile(&db, None));
+        assert!(!run_profile(&db));
     }
 }

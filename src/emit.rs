@@ -240,25 +240,13 @@ fn is_builtin_type_name(name: &str) -> bool {
             | "uintptr_t"
             | "size_t"
             | "ptrdiff_t"
-            | "DWRITE_FONT_WEIGHT"
-            | "DWRITE_FONT_STYLE"
-            | "DWRITE_FONT_STRETCH"
-            | "TouchKeyboardNotificationsDesired"
-            | "XmlNodeType"
-            | "StructureChangeType"
-            | "TOUCHTOOLTIP_INPUT"
-            | "TOUCHTOOLTIP_TYPE"
-            | "TOUCHTOOLTIP_OPTION_FLAGS"
-            | "TOUCHTOOLTIP_LAYOUT_DIRECTION"
-            | "TOUCHTOOLTIP_PLACEMENT"
-            | "TOUCHTOOLTIP_CREATE_FLAGS"
     )
 }
 
 fn forward_preamble() -> String {
     let mut out = String::new();
     out.push_str("#pragma once\n\n");
-    out.push_str("#include <cstdint>\n\n");
+    out.push_str("#include <cstddef>\n#include <cstdint>\n#include <exception>\n#include <new>\n#include <typeinfo>\n\n");
     out.push_str("// Forward declarations (automatically generated)\n");
     out.push_str("class WindissectOpaque;\n");
     out
@@ -292,6 +280,9 @@ fn emit_generic_forwards(ns_classes: &BTreeMap<String, BTreeSet<String>>, out: &
         })
         .collect();
     for (ns, names) in ns_classes {
+        if ns == "std" || ns.starts_with("std::") {
+            continue;
+        }
         if let Some(first) = ns.split("::").next()
             && ns_classes
                 .get("")
@@ -757,15 +748,7 @@ fn clean_cpp_type(s: &str, current_class: &str, class_set: &BTreeSet<String>) ->
         .replace("struct ", "")
         .replace("union ", "");
 
-    // Self-referential class type simplification inside class body
-    if !current_class.is_empty() {
-        let full_directui = format!("DirectUI::{current_class}");
-        if cleaned.contains(&full_directui) {
-            cleaned = cleaned.replace(&full_directui, current_class);
-        }
-    }
-
-    qualify_cpp_paths(apply_compat_type_rewrites(cleaned))
+    qualify_cpp_paths(cleaned)
 }
 
 fn qualify_cpp_paths(mut value: String) -> String {
@@ -823,158 +806,67 @@ fn clean_cpp_return_type(value: &str, class: &str, class_set: &BTreeSet<String>)
     cleaned
 }
 
-fn apply_compat_type_rewrites(mut cleaned: String) -> String {
-    if cleaned.contains("STACK_SYMBOL_INFO") {
-        cleaned = cleaned.replace("CallstackTracker::STACK_SYMBOL_INFO", "void*");
-    }
-    if cleaned.contains("SWF::Bits") {
-        cleaned = cleaned
-            .replace("class SWF::Bits", "void*")
-            .replace("SWF::Bits", "void*");
-    }
-    if cleaned.contains("LineSegment") {
-        cleaned = cleaned
-            .replace("struct SWF::Shape::LineSegment", "void*")
-            .replace("Shape::LineSegment", "void*");
-    }
-    if cleaned.contains("SWF::Types::BrushType") {
-        cleaned = cleaned.replace("enum SWF::Types::BrushType", "int");
-    }
-    if cleaned.contains("TILING_DATA") {
-        cleaned = cleaned
-            .replace("ContentTiler::TILING_DATA", "void*")
-            .replace("DirectUI::ContentTiler::TILING_DATA", "void*");
-    }
-    if cleaned.contains("CCacheThread::Invoke") {
-        cleaned = cleaned
-            .replace(
-                "class DirectUI::StyleSheetCache::CCacheThread::Invoke",
-                "void",
-            )
-            .replace("CCacheThread::Invoke", "void");
-    }
-    if cleaned.contains("::AccessibleButton::ACCESSIBLEROLE") {
-        cleaned = cleaned.replace(
-            "struct DirectUI::AccessibleButton::ACCESSIBLEROLE",
-            "uintptr_t",
-        );
-    }
-    if cleaned.contains("::TouchTooltipTimings::TIMINGS") {
-        cleaned = cleaned.replace("struct DirectUI::TouchTooltipTimings::TIMINGS", "uintptr_t");
-    }
-    if cleaned.contains("::Internal::ListenerData") {
-        cleaned = cleaned.replace("struct DirectUI::Internal::ListenerData", "uintptr_t");
-    }
-    if cleaned.contains("::SmoothDot::DRAW_PARAMS") {
-        cleaned = cleaned.replace("struct DirectUI::SmoothDot::DRAW_PARAMS", "uintptr_t");
-    }
-    if cleaned.contains("::CActivityOverlay::FUNCMODE") {
-        cleaned = cleaned.replace("enum DirectUI::CActivityOverlay::FUNCMODE", "int");
-    }
-    if cleaned.contains("SWF::Tag::TagID") {
-        cleaned = cleaned.replace("enum SWF::Tag::TagID", "int");
-    }
-    if cleaned.contains("::GraphicsPath") {
-        cleaned = cleaned.replace("class Gdiplus::GraphicsPath", "void");
-    }
-    if cleaned.contains("::SmoothingMode") {
-        cleaned = cleaned.replace("enum Gdiplus::SmoothingMode", "int");
-    }
-    if cleaned.contains("::DUIXmlParser::ParsedArg") {
-        cleaned = cleaned.replace("union DirectUI::DUIXmlParser::ParsedArg", "void*");
-    }
-    if cleaned.contains("CheckedStateFlags") {
-        cleaned = cleaned
-            .replace("enum DirectUI::CheckedStateFlags", "int")
-            .replace("enum CheckedStateFlags", "int");
-    }
-    if cleaned.contains("::_DUI_PARSE_STATE") {
-        cleaned = cleaned.replace("enum DirectUI::_DUI_PARSE_STATE", "int");
-    }
-    if cleaned.contains("Schema::Event") {
-        cleaned = cleaned
-            .replace("enum DirectUI::Schema::Event", "int")
-            .replace("Schema::Event", "int");
-    }
-    if cleaned.contains("::Impl::ParserCacheEntry") {
-        cleaned = cleaned.replace("struct DirectUI::Impl::ParserCacheEntry", "void*");
-    }
-    if cleaned.contains("InvokeHelper::InvokeArgs") {
-        cleaned = cleaned.replace("InvokeHelper::InvokeArgs", "void");
-    }
-    if cleaned.contains("class SWF::Tag") {
-        cleaned = cleaned.replace("class SWF::Tag", "void*");
-    }
-    if cleaned.contains("SWF::SWF") {
-        cleaned = cleaned
-            .replace("class SWF::SWF", "class SWF")
-            .replace("SWF::SWF", "SWF");
-    }
-    if cleaned.contains("class SWF::Movie") || cleaned.contains("SWF::Movie") {
-        cleaned = cleaned
-            .replace("class SWF::Movie", "void*")
-            .replace("SWF::Movie", "void*");
-    }
-    if cleaned.contains("class SWF::Fluster") || cleaned.contains("SWF::Fluster") {
-        cleaned = cleaned
-            .replace("class SWF::Fluster", "void*")
-            .replace("SWF::Fluster", "void*");
-    }
-    cleaned
-}
-
 /// List the (namespace, class) pairs present, with member counts.
 pub fn classes(db: &Database) -> Vec<(String, String, usize)> {
     use std::collections::BTreeMap;
+    let full = |ns: &str, class: &str| {
+        if ns.is_empty() || ns == "global" {
+            class.to_string()
+        } else {
+            format!("{ns}::{class}")
+        }
+    };
     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // A demangled `A::f` cannot tell a namespace from a class. A scope is a class only
+    // with evidence: a member with an access specifier (free functions have none) or a
+    // vftable.
+    let mut proven_classes: BTreeSet<String> = BTreeSet::new();
     for s in &db.symbols {
         if s.library || !s.sig.parse_ok {
             continue;
         }
-        if let Some(class) = &s.sig.class {
-            // Names that are namespaces (or namespace/class collisions) cannot
-            // be emitted as standalone classes without a redeclaration clash.
-            const NS_NAMES: &[&str] = &[
-                "DirectUI",
-                "SWF",
-                "Library",
-                "Windows",
-                "Microsoft",
-                "Gdiplus",
-                "D2D1",
-                "Immersive",
-                "UI",
-                "WRL",
-                "Wrappers",
-                "Tag",
-                "BinaryFile",
-                "Impl",
-                "Internal",
-                "ParserTools",
-                "StyleSheetCache",
-                "type_info",
-                "exception",
-            ];
-            if class.contains('<')
-                || !is_cpp_identifier(class)
-                || is_builtin_type_name(class)
-                || NS_NAMES.contains(&class.as_str())
-            {
-                continue;
-            }
-            let ns = s.sig.namespace.clone().unwrap_or_default();
-            if !valid_cpp_namespace(&ns) {
-                continue;
-            }
-            *counts.entry((ns, class.clone())).or_default() += 1;
+        let Some(class) = &s.sig.class else {
+            continue;
+        };
+        let ns = s.sig.namespace.clone().unwrap_or_default();
+        if s.sig.access.is_some() || s.mangled.starts_with("??_7") {
+            proven_classes.insert(full(&ns, class));
         }
+        if class.contains('<')
+            || !is_cpp_identifier(class)
+            || is_builtin_type_name(class)
+            || is_standard_library_name(&ns, class)
+            || !valid_cpp_namespace(&ns)
+        {
+            continue;
+        }
+        *counts.entry((ns, class.clone())).or_default() += 1;
     }
+    // Only proven classes get a header, and not one nested in another class: its outer
+    // class declares it, and a standalone header would have to open that class as a
+    // namespace, which C++ rejects.
+    counts.retain(|(ns, class), _| {
+        let nested_in_class = ns
+            .match_indices("::")
+            .map(|(at, _)| &ns[..at])
+            .chain(std::iter::once(ns.as_str()))
+            .any(|scope| !scope.is_empty() && proven_classes.contains(scope));
+        proven_classes.contains(&full(ns, class)) && !nested_in_class
+    });
     let mut v: Vec<_> = counts
         .into_iter()
         .map(|((namespace, class), count)| (namespace, class, count))
         .collect();
     v.sort_by_key(|item| std::cmp::Reverse(item.2));
     v
+}
+
+/// Types the standard headers the forwards include already declare: `std::` itself, and
+/// MSVC's global `type_info`.
+fn is_standard_library_name(namespace: &str, class: &str) -> bool {
+    namespace == "std"
+        || namespace.starts_with("std::")
+        || ((namespace.is_empty() || namespace == "global") && class == "type_info")
 }
 
 fn valid_cpp_namespace(namespace: &str) -> bool {
@@ -1255,7 +1147,7 @@ fn emit_class_header_files(
     let mut candidate_includes = Vec::new();
 
     fs::write(out_dir.join("windissect_abi.h"), abi_metadata_header(db))?;
-    includes_list.push("windissect_abi.h".to_string());
+    candidate_includes.push("windissect_abi.h".to_string());
     fs::write(
         out_dir.join("windissect_forwards.h"),
         &context.forward_declarations,
@@ -1971,12 +1863,17 @@ fn direct_call_preamble(db: &Database) -> String {
              if (live_timestamp != {timestamp}U || rva >= image_size) return nullptr;\n\
              return base + rva;\n\
          }}\n\
-         inline ResolveRva resolver = default_resolver;\n\
+         inline ResolveRva resolver = nullptr; // Explicit identity/lifetime-validating resolver required.\n\
          #else\n\
          inline ResolveRva resolver = nullptr;\n\
          #endif"
     );
     out = out.replace("__DEFAULT_RESOLVER__", &windows_resolver);
+    let _ = writeln!(
+        out,
+        "namespace windissect_calls {{ inline constexpr const char* expected_binary_sha256 = \"{}\"; }}",
+        cpp_string(db.binary.sha256.as_deref().unwrap_or(""))
+    );
     out
 }
 
@@ -2067,23 +1964,24 @@ mod tests {
 
     #[test]
     fn namespace_qualified_class_pointer_keeps_one_pointer_level() {
-        let classes = std::iter::once("DirectUI::Element".to_string()).collect();
+        let classes = std::iter::once("Ui::Element".to_string()).collect();
+        // Fully qualified, so it names the same class from any scope.
         assert_eq!(
-            clean_cpp_type("class DirectUI::Element *", "Element", &classes),
-            "Element *"
+            clean_cpp_type("class Ui::Element *", "Element", &classes),
+            "::Ui::Element *"
         );
     }
 
     #[test]
     fn class_name_suffix_is_not_rewritten_as_a_different_class() {
-        let classes = std::iter::once("DirectUI::HWNDElementProvider".to_string()).collect();
+        let classes = std::iter::once("Ui::HWNDElementProvider".to_string()).collect();
         assert_eq!(
             clean_cpp_type(
-                "class DirectUI::HWNDElementProvider * *",
+                "class Ui::HWNDElementProvider * *",
                 "HWNDElementProvider",
                 &classes,
             ),
-            "HWNDElementProvider * *"
+            "::Ui::HWNDElementProvider * *"
         );
     }
 

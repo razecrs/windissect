@@ -16,7 +16,54 @@ const CALLCONVS: &[&str] = &[
 /// Demangle one MSVC name to a full declaration; None if not a valid mangling.
 pub fn demangle(mangled: &str) -> Option<String> {
     let flags = DemangleFlags::COMPLETE | DemangleFlags::SPACE_AFTER_COMMA;
-    msvc_demangler::demangle(mangled, flags).ok()
+    msvc_demangler::demangle(mangled, flags)
+        .ok()
+        .or_else(|| undecorate(mangled))
+}
+
+/// Microsoft's own undecorator (dbghelp, in every Windows install), for the names the
+/// crate above gives up on: deeply nested lambdas and templates, about one name in ten
+/// in a large C++ program. Its output has the same shape as the crate's.
+#[cfg(windows)]
+fn undecorate(mangled: &str) -> Option<String> {
+    use std::ffi::CString;
+    use std::sync::Mutex;
+    use windows_sys::Win32::System::Diagnostics::Debug::UnDecorateSymbolName;
+    // dbghelp is single threaded.
+    static DBGHELP: Mutex<()> = Mutex::new(());
+    // MSVC names stay under 4 KiB decorated; their undecorated form can be several
+    // times that.
+    const CAPACITY: usize = 64 * 1024;
+    if !mangled.starts_with('?') || mangled.len() > 8192 {
+        return None;
+    }
+    let input = CString::new(mangled).ok()?;
+    let mut buffer = vec![0u8; CAPACITY];
+    let written = {
+        let _guard = DBGHELP.lock().ok()?;
+        // SAFETY: `input` is NUL-terminated and `buffer` is CAPACITY bytes long, which
+        // is the length passed; flags 0 is UNDNAME_COMPLETE.
+        unsafe {
+            UnDecorateSymbolName(
+                input.as_ptr().cast(),
+                buffer.as_mut_ptr(),
+                u32::try_from(CAPACITY).ok()?,
+                0,
+            )
+        }
+    };
+    let written = usize::try_from(written).ok()?;
+    if written == 0 || written >= CAPACITY {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buffer[..written]).into_owned();
+    // dbghelp hands back the input unchanged when it cannot undecorate either.
+    (text != mangled && !text.starts_with('?')).then_some(text)
+}
+
+#[cfg(not(windows))]
+fn undecorate(_: &str) -> Option<String> {
+    None
 }
 
 /// Structure a demangled declaration; `parse_ok=false` if not fully split.
@@ -213,6 +260,97 @@ fn is_accessor(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse_decl;
+
+    /// A symbol as extraction builds it: the demangled declaration parsed, then classified.
+    fn shaped(mangled: &str, demangled: &str) -> (crate::model::Signature, crate::model::Kind) {
+        let mut symbol = crate::extract::blank(
+            mangled.into(),
+            mangled.into(),
+            0,
+            false,
+            crate::model::Provenance::Pdb,
+        );
+        symbol.demangled = Some(demangled.into());
+        symbol.sig = parse_decl(demangled);
+        let kind = super::classify(&symbol);
+        (symbol.sig, kind)
+    }
+
+    // The facts the old `verify --profile dui70` checked on one DLL, as signatures in the
+    // exact shape MSVC's demangler produces, so they run on every `cargo test`.
+
+    #[test]
+    fn refcount_method_without_parameters() {
+        let (sig, kind) = shaped(
+            "?AddRef@Element@Ui@@QEAAKXZ",
+            "public: unsigned long __cdecl Ui::Element::AddRef(void)",
+        );
+        assert!(sig.parse_ok);
+        assert_eq!(
+            sig.ret.as_ref().map(|t| t.text.as_str()),
+            Some("unsigned long")
+        );
+        assert_eq!(sig.params.len(), 0);
+        assert_eq!(kind, crate::model::Kind::Refcount);
+    }
+
+    #[test]
+    fn setter_is_an_accessor_with_one_parameter() {
+        let (sig, kind) = shaped(
+            "?SetVisible@Element@Ui@@QEAAJ_N@Z",
+            "public: long __cdecl Ui::Element::SetVisible(bool)",
+        );
+        assert_eq!(sig.ret.as_ref().map(|t| t.text.as_str()), Some("long"));
+        assert_eq!(sig.params.len(), 1);
+        assert_eq!(sig.params[0].text, "bool");
+        assert_eq!(kind, crate::model::Kind::Accessor);
+    }
+
+    #[test]
+    fn function_pointer_parameter_parses_to_a_fnptr() {
+        let (sig, _) = shaped(
+            "?Add@Element@Ui@@QEAAJPEAV12@P6AHPEBX0@Z@Z",
+            "public: long __cdecl Ui::Element::Add(class Ui::Element *, int (__cdecl *)(void const *, void const *))",
+        );
+        assert!(sig.parse_ok);
+        assert_eq!(sig.params.len(), 2);
+        assert!(matches!(
+            sig.params[1].ast,
+            crate::model::Type::FnPtr { .. }
+        ));
+    }
+
+    #[test]
+    fn static_factory_keeps_storage_and_parameters() {
+        let (sig, _) = shaped(
+            "?Create@XProvider@Ui@@SAJPEAVElement@2@PEAUIXProviderCP@2@PEAPEAV12@@Z",
+            "public: static long __cdecl Ui::XProvider::Create(class Ui::Element *, class Ui::IXProviderCP *, class Ui::XProvider * *)",
+        );
+        assert_eq!(sig.storage.as_deref(), Some("static"));
+        assert_eq!(sig.params.len(), 3);
+    }
+
+    /// The names in a file (one per line, `WINDISSECT_UNDEMANGLED`) that the crate cannot
+    /// demangle: how many the dbghelp fallback names.
+    #[test]
+    #[ignore = "needs a list of names"]
+    #[cfg(windows)]
+    fn dbghelp_names_what_the_crate_cannot() {
+        let path = std::env::var("WINDISSECT_UNDEMANGLED").unwrap();
+        let list = std::fs::read_to_string(path).unwrap();
+        let (mut named, mut total) = (0, 0);
+        for name in list.lines().filter(|l| !l.is_empty()) {
+            total += 1;
+            if let Some(text) = super::demangle(name) {
+                named += 1;
+                if named <= 2 {
+                    println!("{}", &text[..text.len().min(300)]);
+                }
+            }
+        }
+        println!("named {named} of {total}");
+        assert!(named > 0);
+    }
 
     #[test]
     fn parses_method_returning_function_pointer() {

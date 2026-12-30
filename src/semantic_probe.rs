@@ -1,6 +1,6 @@
 //! Exact-build, opt-in semantic runtime probing.
 
-use crate::model::{Database, SemanticEnum, SemanticEnumValue, SemanticStatus};
+use crate::model::{Database, SemanticStatus};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(any(windows, test))]
@@ -100,6 +100,14 @@ pub fn import_result(db: &mut Database, path: &Path) -> Result<usize> {
     let result: ProbeResult = serde_json::from_slice(
         &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
     )?;
+    ensure!(result.schema == 1, "unsupported probe result schema");
+    ensure!(
+        db.binary
+            .sha256
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&result.binary_sha256)),
+        "probe result binary hash mismatch"
+    );
     let mut imported = 0;
     for observation in result.observations {
         if observation.status == "enum-range" {
@@ -109,7 +117,13 @@ pub fn import_result(db: &mut Database, path: &Path) -> Result<usize> {
         if observation.status != "returned" {
             continue;
         }
-        let digest = Sha256::digest(observation.id.as_bytes());
+        let digest = Sha256::digest(
+            format!(
+                "{}:{}:{}",
+                result.binary_sha256, observation.id, observation.detail
+            )
+            .as_bytes(),
+        );
         let suffix = &crate::hex::lower(&digest)[..16];
         let evidence_id = format!("ev:runtime-return:{suffix}");
         let proof_id = format!("proof:runtime-return:{suffix}");
@@ -154,14 +168,19 @@ pub fn import_result(db: &mut Database, path: &Path) -> Result<usize> {
     Ok(imported)
 }
 
-/// Import a `CallEnumProbe` observation: every candidate value the target
-/// accepted (a non-negative HRESULT) becomes a proof-gated `EnumValue` claim,
-/// backed by evidence naming this exact binary hash and the probe id.
+/// Record accepted inputs, without claiming they are declared enumerators.
 fn import_enum_range(
     db: &mut Database,
     observation: &ProbeObservation,
     binary_sha256: &str,
 ) -> Result<usize> {
+    ensure!(
+        db.binary
+            .sha256
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(binary_sha256)),
+        "probe result binary hash mismatch"
+    );
     let parsed: serde_json::Value =
         serde_json::from_str(&observation.detail).context("parsing enum-range probe detail")?;
     let enum_name = parsed
@@ -191,7 +210,13 @@ fn import_enum_range(
             continue;
         };
 
-        let digest = Sha256::digest(format!("{enum_name}:{value}:{binary_sha256}").as_bytes());
+        let digest = Sha256::digest(
+            format!(
+                "{enum_name}:{value}:{binary_sha256}:{}:{}",
+                observation.id, observation.detail
+            )
+            .as_bytes(),
+        );
         let suffix = &crate::hex::lower(&digest)[..16];
         let evidence_id = format!("ev:runtime-enum:{suffix}");
         let proof_id = format!("proof:runtime-enum:{suffix}");
@@ -200,7 +225,6 @@ fn import_enum_range(
             continue;
         }
 
-        let member_name = format!("value_{value}");
         db.evidence.push(crate::model::Evidence {
             id: evidence_id.clone(),
             kind: crate::model::EvidenceKind::Dataflow,
@@ -227,11 +251,13 @@ fn import_enum_range(
             }],
         });
         db.claims.push(crate::model::Claim {
-            id: claim_id.clone(),
-            subject: crate::model::ClaimSubject::EnumValue {
-                owner: enum_name.clone(),
-                name: member_name.clone(),
-                value,
+            id: claim_id,
+            subject: crate::model::ClaimSubject::Text {
+                category: "runtime-accepted-input".into(),
+                text: format!(
+                    "{} accepted {value} for {enum_name}; observation: {}",
+                    observation.id, observation.detail
+                ),
             },
             status: crate::model::ClaimStatus::Derived,
             usability: crate::model::Usability::Verified,
@@ -239,30 +265,6 @@ fn import_enum_range(
             proof_id: Some(proof_id),
         });
 
-        let entry = db
-            .semantic
-            .enums
-            .iter_mut()
-            .find(|candidate| candidate.qualified_name == enum_name);
-        match entry {
-            Some(existing) => existing.values.push(SemanticEnumValue {
-                name: member_name,
-                value,
-                status: SemanticStatus::Verified,
-                claim_ids: vec![claim_id],
-            }),
-            None => db.semantic.enums.push(SemanticEnum {
-                qualified_name: enum_name.clone(),
-                underlying_type: None,
-                status: SemanticStatus::Candidate,
-                values: vec![SemanticEnumValue {
-                    name: member_name,
-                    value,
-                    status: SemanticStatus::Verified,
-                    claim_ids: vec![claim_id],
-                }],
-            }),
-        }
         imported += 1;
     }
     Ok(imported)
@@ -902,28 +904,13 @@ mod tests {
         };
         let imported = import_enum_range(&mut db, &observation, "BB".repeat(32).as_str()).unwrap();
         assert_eq!(imported, 2);
-        let enum_record = db
-            .semantic
-            .enums
-            .iter()
-            .find(|e| e.qualified_name == "SomeEnum")
-            .expect("enum recorded");
-        assert_eq!(enum_record.values.len(), 2);
-        assert!(
-            enum_record
-                .values
-                .iter()
-                .all(|v| v.status == SemanticStatus::Verified)
-        );
-        assert!(db.claims.iter().any(
-            |c| matches!(&c.subject, crate::model::ClaimSubject::EnumValue { owner, value, .. } if owner == "SomeEnum" && *value == 0)
-        ));
+        assert!(db.semantic.enums.is_empty());
+        assert!(db.claims.iter().all(|c| matches!(&c.subject, crate::model::ClaimSubject::Text { category, .. } if category == "runtime-accepted-input")));
         // Re-importing the same observation must not duplicate claims.
         let reimported =
             import_enum_range(&mut db, &observation, "BB".repeat(32).as_str()).unwrap();
         assert_eq!(reimported, 0);
-        assert_eq!(db.semantic.enums.len(), 1);
-        assert_eq!(db.semantic.enums[0].values.len(), 2);
+        assert!(db.semantic.enums.is_empty());
     }
 
     #[cfg(not(windows))]
@@ -986,6 +973,13 @@ mod tests {
         assert_eq!(import_result(&mut db, &path).unwrap(), 1);
         assert_eq!(db.proven_claim_ids().len(), 1);
         assert_eq!(import_result(&mut db, &path).unwrap(), 0);
+        db.binary.sha256 = Some("BB".repeat(32));
+        assert!(import_result(&mut db, &path).is_err());
+        assert_eq!(
+            db.claims.len(),
+            1,
+            "wrong-build import must not mutate claims"
+        );
         std::fs::remove_file(path).unwrap();
     }
 }

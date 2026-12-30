@@ -1,7 +1,7 @@
 //! Strict separation between verified claims and evidence-only candidates.
 
 use crate::diff::atomic_write;
-use crate::model::{Claim, Database, Usability};
+use crate::model::{Claim, Database};
 use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
@@ -30,7 +30,7 @@ pub fn emit(db: &Database, out: &Path) -> Result<()> {
         claims: db
             .claims
             .iter()
-            .filter(|claim| claim.usability == Usability::MetadataOnly)
+            .filter(|claim| !proven_claim_ids.contains(claim.id.as_str()))
             .collect(),
     };
     atomic_write(

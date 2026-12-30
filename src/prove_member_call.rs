@@ -313,6 +313,13 @@ fn find_function<'a>(db: &'a Database, symbol: &str) -> Result<&'a FunctionAnaly
     if found.next().is_some() {
         bail!("{symbol} names more than one analysed function");
     }
+    // A compact IR keeps the function list but not its instructions: nothing to prove from.
+    if f.instructions.is_empty() {
+        bail!(
+            "{symbol}'s instructions are not in this IR; extract with --retain-instructions \
+             (or pgressive) first"
+        );
+    }
     Ok(f)
 }
 
@@ -531,6 +538,7 @@ mod tests {
             symbol_ids: vec![symbol.to_string()],
             instructions,
             cfg_edges: Vec::new(),
+            spilled: None,
         }
     }
 

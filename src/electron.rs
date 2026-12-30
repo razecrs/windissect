@@ -1736,6 +1736,7 @@ impl AssemblyState {
             schema: SCHEMA_VERSION,
             generated: crate::date_today(),
             tool: "rust: electron-asar".into(),
+            analysis: crate::model::ANALYSIS_REVISION,
             binary: BinaryInfo {
                 file: self.app_name.unwrap_or(self.display_name),
                 sha256: Some(composite_sha),
@@ -1989,6 +1990,7 @@ fn electron_symbol(
         is_code: false,
         forwarder: None,
         body_hash,
+        shape_hash: String::new(),
         exported: true,
         library: false,
         kind,
@@ -2114,7 +2116,7 @@ mod tests {
         electron_command(&tmp, &ir_out, Some(&unpack_dir)).unwrap();
 
         let db: Database = serde_json::from_slice(&fs::read(&ir_out).unwrap()).unwrap();
-        assert!(crate::verify::run_profile(&db, None));
+        assert!(crate::verify::run(&db));
 
         let app = db.electron.as_ref().unwrap();
         assert_eq!(app.electron_version.resolved.as_deref(), Some("44.10.2"));

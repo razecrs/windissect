@@ -753,6 +753,10 @@ fn add_type_proof(db: &mut Database, ty: &ResolvedType) {
 
 fn add_field_proofs(db: &mut Database, ty: &ResolvedType, proof_id: &str) {
     for (field_index, field) in ty.fields.iter().enumerate() {
+        // Static storage belongs to the class namespace, not an instance.
+        if field.is_static {
+            continue;
+        }
         let evidence_id = format!("ev:pdb-field:{:X}:{field_index}", ty.index);
         db.evidence.push(Evidence {
             id: evidence_id.clone(),
@@ -813,7 +817,9 @@ fn add_base_proofs(db: &mut Database, ty: &ResolvedType, proof_id: &str) {
             subject: ClaimSubject::Base {
                 derived: ty.name.clone(),
                 base: base_name,
-                offset: Some(i64::from(base.offset)),
+                // A virtual base requires vbptr/vbtable evaluation for the
+                // complete object; the parser's zero is only a placeholder.
+                offset: (!base.is_virtual).then_some(i64::from(base.offset)),
                 is_virtual: base.is_virtual,
             },
             status: ClaimStatus::Observed,
@@ -907,6 +913,51 @@ mod tests {
     fn access_values() {
         assert_eq!(access(1), "private");
         assert_eq!(access(3), "public");
+    }
+    #[test]
+    fn static_storage_and_virtual_base_offsets_are_not_fabricated() {
+        let mut db = Database::default();
+        let ty = ResolvedType {
+            index: 4096,
+            name: "C".into(),
+            kind: TypeKind::Class,
+            size: 16,
+            packed: false,
+            fields: vec![FieldDef {
+                name: "counter".into(),
+                type_index: 1,
+                type_name: Some("int".into()),
+                offset: 0,
+                width: Some(4),
+                is_static: true,
+                access: "public",
+                bit_offset: None,
+                bit_size: None,
+            }],
+            bases: vec![BaseClassDef {
+                type_index: 2,
+                type_name: Some("Base".into()),
+                offset: 0,
+                is_virtual: true,
+                access: "public",
+                vbptr_offset: Some(8),
+                vbtable_index: Some(1),
+            }],
+            methods: vec![],
+            underlying_type: None,
+            enum_values: vec![],
+        };
+        add_field_proofs(&mut db, &ty, "proof");
+        assert!(db.claims.is_empty());
+        add_base_proofs(&mut db, &ty, "proof");
+        assert!(matches!(
+            db.claims[0].subject,
+            ClaimSubject::Base {
+                offset: None,
+                is_virtual: true,
+                ..
+            }
+        ));
     }
     #[test]
     fn calling_conventions() {
