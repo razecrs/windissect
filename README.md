@@ -6,7 +6,7 @@
 
 **Proven maps of Windows internals, from a binary and its PDB.**
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-5b84f7)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5b84f7)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/razecrs/windissect?label=version&color=5b84f7)](https://github.com/razecrs/windissect/releases/latest)
 ![Windows x64 and Linux x64](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-2f4fc0)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-2f4fc0)
@@ -76,7 +76,7 @@ Extracting the DLL and PDB takes about 2 seconds, and semantic refinement about
 
 ## Desktop app
 
-Version 1.0 ships a desktop workbench, `Windissect-GUI.exe`. It opens a
+Windissect ships a desktop workbench, `Windissect-GUI.exe`. It opens a
 binary, downloads the exact PDB when needed, and lets you browse types,
 vtables, functions and evidence without touching the command line. No
 installation or administrator rights are needed. Output goes to
@@ -102,6 +102,25 @@ pwsh -File scripts/demo.ps1
 This analyzes your installed `amsi.dll`, verifies the IR, and writes C, C++,
 Rust, symbol and evidence output to `target/demo/amsi/`. See
 [docs/quickstart.md](docs/quickstart.md) for the full DirectUI run.
+
+## Updates
+
+An installed Windissect (from the installer or the release zip/tarball) tells you on
+the terminal when a newer release is out; it checks GitHub at most once a day, in the
+background. To install it, or to go back:
+
+```powershell
+windissect update              # latest release
+windissect update --check      # only say whether one is newer
+windissect update --version 1.5.0
+windissect rollback            # the release before this one
+windissect rollback --list
+windissect rollback 1.5.0
+```
+
+Both verify the download against the release's published SHA-256 before touching
+anything. Releases before 1.5.0 have no `update`, so rolling back below it asks first.
+Set `WINDISSECT_NO_UPDATE_CHECK=1` to turn the check off.
 
 ## Interactive terminal UI
 
@@ -282,7 +301,10 @@ the blade in the logo. The artwork and its source are in
 
 ## License
 
-Windissect is licensed under the [GNU Affero General Public License v3.0](LICENSE).
+Windissect is licensed under the [MIT License](LICENSE).
 
-For a commercial license (using Windissect in closed-source products or
-services without the AGPL terms), contact raze.crs@proton.me.
+The Windissect logo and the Elytra mascot are not part of that license. They are
+all rights reserved; see [gui/assets/brand/LICENSE](gui/assets/brand/LICENSE).
+
+Releases up to v1.0.1 were published under AGPL-3.0; every release from
+v1.5.0 on is MIT.

@@ -58,6 +58,20 @@ flowchart LR
   and no open conflict names it.
 - Callable C++ and Rust helpers also need verified address and signature
   claims for the same symbol.
+- A vftable slot is named only when the choice is forced: one virtual alias of
+  the table's own class, else one in its known hierarchy. When several
+  hierarchy aliases share the address (ICF), the slot stays unnamed. With no
+  hierarchy alias, the slot takes the target's name only if the PDB holds
+  exactly one code symbol there and it parses as a virtual member: the table's
+  public `??_7` symbol gives its class external linkage, so any other function
+  folded onto that address would be a second name. Each named slot records
+  the rule that named it (`target_identity`).
+- A base named only by a `ClassInfo<Derived, Base, ...>` template stays a
+  candidate. When Derived's primary vftable matches all of Base's slots, the
+  match is recorded as evidence (`msvc.vftable-prefix-base`) with a failing
+  proof: it can't show that the template's argument is the direct base, that
+  the PDB names every function a slot holds, or that the base sits at offset
+  0. Proving the base takes RTTI or PDB layout evidence.
 - Reference headers from other projects can open a recovery job but can never
   verify one. Only evidence from the exact PE, PDB or disassembly can.
 - Discovered functions are never called automatically. Runtime probing needs
@@ -69,40 +83,46 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | CLI |
-| `extract.rs`, `pdbsym.rs`, `pdbtype.rs` | PE identity and exports, PDB symbols, procedures and types |
-| `demangle.rs`, `typeparse.rs` | MSVC demangling and type parsing |
-| `enrich.rs` | Function boundaries, instructions, hashes, calls, thunks, imports |
-| `rtti.rs`, `layoutinfer.rs`, `reflection.rs` | Vftables, member observations, reflection metadata |
-| `winmd.rs`, `emit_winrt.rs` | ECMA-335 `.winmd` metadata extraction and `WinRT` C headers |
+| `main.rs`, `cli_schema.rs`, `settings.rs` | CLI entry point, JSON command schema reflection for front-ends, shared settings |
+| `selfupdate.rs`, `file_access.rs` | GitHub release checks/updates/rollback, Restart Manager file-lock diagnostics |
+| `extract.rs`, `pdbsym.rs`, `pdbtype.rs`, `strings.rs` | PE identity and exports, PDB symbols/procedures/types, ASCII/UTF-16LE string scan |
+| `demangle.rs`, `typeparse.rs` | MSVC demangling (with `dbghelp` fallback) and type parsing |
+| `enrich.rs`, `descent.rs`, `stream.rs` | Function boundaries, recursive descent, instructions, body/shape hashes, calls, imports, RAM/disk/hybrid spilling |
+| `rtti.rs`, `layoutinfer.rs`, `reflection.rs`, `prefix_base.rs` | PE-native RTTI & vftables, x64 `this`-alias layout dataflow, reflection metadata, vftable-prefix base evidence |
+| `prove_member_call.rs`, `syscalls.rs` | Standalone member-call dataflow prover, `ntoskrnl`/`win32k` syscall tables and 9-obligation stub proofs |
+| `decompile.rs` | Optional headless IDA Pro / Hex-Rays candidate pseudocode adapter |
+| `winmd.rs`, `emit_winrt.rs` | ECMA-335 `.winmd` metadata extraction and `WinRT` C IID/vtable/struct headers |
 | `asar.rs`, `electron_js.rs`, `electron.rs` | Electron `.asar` parsing, loader exact shape, API & IPC channel recovery |
-| `model.rs` | IR: evidence, claims, proofs, conflicts, symbols, types, semantic facts |
-| `verify.rs` | Graph and identity invariants, optional target profiles |
-| `emit.rs`, `emit_rust.rs`, `emit_syms.rs` | C/C++ headers, call helpers, Rust, C symbol tables |
+| `model.rs`, `hex.rs` | IR: evidence, claims, proofs, conflicts, symbols, types, semantic facts |
+| `verify.rs`, `scorecard.rs` | Graph and identity invariants, corpus-wide coverage scorecard |
+| `emit.rs`, `emit_rust.rs`, `emit_syms.rs` | C/C++ headers, call helpers, Rust FFI crates, C symbol tables |
 | `emit_evidence.rs`, `emit_asm.rs`, `docs.rs` | Evidence output, annotated assembly, Markdown docs |
-| `diff.rs`, `history.rs` | Build diffs and per-build archives |
+| `diff.rs`, `history.rs`, `archive.rs`, `rewindows.rs` | Build diffs, per-build archives, offline corpus helpers (`deps`, `symbols`, `manifest`, `catalog`), ReWindows split/join |
 | `evidencepack.rs`, `oracle.rs` | Evidence pack validation, IDA/r2 imports checked against binary identity |
 | `refine.rs`, `recovery_plan.rs` | Reference gap analysis, recovery jobs, recovery plan |
 | `semantic.rs`, `semantic_emit.rs` | Semantic projection and verified/candidate C++ and Rust |
 | `semantic_validate.rs`, `semantic_score.rs` | Compiler round-trips and precision scoring against an oracle |
 | `semantic_probe.rs` | Isolated, manifest-driven runtime probing |
 | `pgressive.rs` | Exhaustive PE/PDB inventory |
-| `cmd/windissect` | Fleet discovery, symbol server downloads, caching, batch runs |
+| `cmd/windissect` | Fleet discovery, symbol server downloads, local PDB validation, caching, batch runs |
+| `gui/`, `tui/` | Desktop workbench (`gpui-kit`) and interactive terminal UI (Ink) |
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `extract` | Build the IR from a PE and optional PDB |
-| `winmd`, `emit-winrt` | Extract `.winmd` `WinRT` metadata and emit C IID/vtable headers |
+| `analyze`, `extract` | Full workspace analysis or build IR from a PE and optional PDB (`--stream ram\|disk\|hybrid`) |
+| `decompile`, `strings` | Optional IDA candidate pseudocode, printable ASCII/UTF-16LE string search |
+| `winmd`, `emit-winrt` | Extract `.winmd` `WinRT` metadata and emit C IID/vtable/struct headers |
 | `electron` | Inspect Electron apps (`.asar`, loader `index.js`, version, APIs, IPC channels) |
 | `pgressive` | Inventory every PE/PDB category, including ones not yet modeled |
-| `verify` | Check IR invariants, optionally with a target profile (`--profile dui70`) |
-| `classes` | List classes by member count |
+| `verify`, `scorecard` | Check IR invariants and measure verified coverage across a corpus |
+| `classes`, `prove-member-call`, `syscalls` | List classes, prove member calls from instruction IR, recover/prove syscall tables |
 | `emit-headers`, `emit-cpp` | C/C++ headers for all classes or one class |
 | `emit-rust`, `emit-syms` | Rust FFI crate, C symbol table |
 | `emit-evidence`, `emit-asm`, `doc` | Evidence output, annotated assembly, Markdown docs |
-| `diff`, `record-build` | Compare two IRs, archive a build |
-| `refine` | Reference comparison and semantic recovery |
-| `score-semantic` | Score verified facts against an exact-build oracle |
+| `diff`, `record-build`, `rewindows` | Compare two IRs, archive a build, split/join IRs for ReWindows git repos |
+| `deps`, `symbols`, `manifest`, `catalog` | Offline dependency graph, symbol-server URLs, target manifests, history catalog |
+| `refine`, `score-semantic` | Reference comparison, semantic recovery, precision scoring against an oracle |
 | `validate-evidence-pack`, `import-oracle` | Evidence packs and IDA/r2 imports |
+| `settings`, `commands`, `update`, `rollback` | Shared settings, JSON CLI schema, in-place self-update and rollback |

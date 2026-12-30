@@ -296,6 +296,20 @@ func (s *server) ensurePosts(ctx context.Context) error {
 			AddField("New: Linux", "CLI, PDB downloader, terminal UI and desktop app for x86-64 Linux. Run `./install.sh` for a menu entry.", false).
 			AddField("Thanks", fmt.Sprintf("Everyone who helped is in %s.", s.mention("thanks")), false),
 		},
+		{"releases", "Windissect release · v1.5.0", starlings.NewEmbed("Windissect 1.5.0").
+			SetURL("https://github.com/razecrs/windissect/releases/tag/v1.5.0").
+			SetColor(0x5B84F7).
+			SetDescription("Now under the MIT license, with in-place updates, shared settings, desktop themes and Winter Elytra, syscall proofs, no-PDB RTTI vftables, and disk-spilled extraction.").
+			AddField("Download", "[Windows installer](https://github.com/razecrs/windissect/releases/download/v1.5.0/Windissect-v1.5.0-setup-x64.exe) · "+
+				"[Windows zip](https://github.com/razecrs/windissect/releases/download/v1.5.0/Windissect-v1.5.0-windows-x64.zip) · "+
+				"[Linux x64](https://github.com/razecrs/windissect/releases/download/v1.5.0/Windissect-v1.5.0-linux-x64.tar.gz)", false).
+			AddField("Highlights", "• **MIT license** from v1.5.0 on (logo and Elytra remain reserved)\n"+
+				"• **In-place updates**: `windissect update` and `windissect rollback` verified against published SHA-256\n"+
+				"• **Shared settings & full front-end parity**: one `settings.json` across CLI, TUI, GUI and fleet; dynamic GUI command forms; 5 themes + System; native Mermaid flowcharts; **Winter Elytra & falling snow** (toggleable in Settings or `windissect settings set winter off`)\n"+
+				"• **Deeper analysis**: proof-gated `ntoskrnl`/`win32k` syscall numbers, PE-native RTTI vftables without a PDB, layout-independent body & shape hashes, call-through import recording, and `--stream ram|disk|hybrid` extraction\n"+
+				"• **TUI & evidence fixes**: standalone Bun exe fixes, cleaner string/form/menu handling, and strict GUI/scorecard proof gating", false).
+			AddField("Upgrading from 1.0.x", "Download 1.5.0 once from the release page — every release after 1.5.0 updates in place with `windissect update`.", false),
+		},
 		{"announcements", "Windissect announcement · launch-1.0", starlings.NewEmbed("Windissect 1.0 is out "+wave).
 			SetURL("https://github.com/razecrs/windissect/releases/tag/v1.0.0").
 			SetColor(0x5B84F7).

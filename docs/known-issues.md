@@ -1,16 +1,18 @@
 # Known issues
 
-## Verified vtables don't verify the base class relationship
+## Template-named bases can't be proven on stripped PDBs
 
-A class can have every vtable slot verified and still stay `candidate` because
-its inheritance link is unverified. On `dui70.dll`, `DirectUI::HWNDElement`
-and `DirectUI::HWNDHost` both stay candidates because their link to
-`DirectUI::ElementWithHWND` isn't proven.
+A class is verified only when all of its bases are, so on these binaries most
+classes stay candidates even when every vtable slot is verified.
 
-Two of the three evidence routes can't work on this binary. `dui70.dll` has no
-RTTI (built with `/GR-`), and the compiler inlined the base constructor, so
-there's no constructor call to follow. The PDB base class record is the only
-route left, and it isn't wired into base relationship promotion yet.
+`dui70.dll` has no RTTI (built with `/GR-`), its public PDB has no type
+records, and the compiler inlined base constructors, so the only base evidence
+is the `ClassInfo<Derived, Base, ...>` template, which names a base without
+proving it. When Derived's primary vftable matches all of Base's slots, the
+match is recorded as `msvc.vftable-prefix-base` evidence (38 bases on
+`dui70.dll`), but it is not proof: it can't show direct inheritance, symbol
+completeness or the base offset. Proving these bases needs RTTI or PDB layout
+evidence, which this binary doesn't have.
 
 ## Some factory functions never get a callable proof
 

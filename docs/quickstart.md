@@ -23,7 +23,7 @@ Microsoft binaries and PDBs aren't included. With a matching `dui70.dll` and
 
 ```powershell
 cargo run --release -- extract .\dui70.dll --pdb .\DUI70.pdb --out target\demo\dui70.json
-cargo run --release -- verify --ir target\demo\dui70.json --profile dui70
+cargo run --release -- verify --ir target\demo\dui70.json
 cargo run --release -- emit-evidence --ir target\demo\dui70.json --out target\demo\dui70-evidence
 ```
 

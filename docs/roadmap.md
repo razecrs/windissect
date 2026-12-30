@@ -20,28 +20,30 @@ tarball with a per-user installer (`scripts/package-linux.sh`). Still open:
 
 ## v1.5.0: Settings and appearance
 
-The desktop app ships with one fixed look. The theme is hard-coded to dark
-(`gui/src/main.rs`, `Theme::change(ThemeMode::Dark, ..)`), and the code font is
-the `MONO` constant (`"Cascadia Mono"` in `gui/src/shell.rs`). There is nowhere
-for a user to change either.
+Shipped in v1.5.0:
 
-- **Settings page.** Add a gear to the activity bar, under Tools. It opens
-  Settings as a sidebar section or an editor tab, like Docs and Tools.
-- **Light mode.** Offer Light, Dark and System, where System follows Windows'
-  app theme and switches live when Windows changes. Every hand-picked colour in
-  `shell.rs` has to come from the theme so that nothing stays dark-on-dark or
-  light-on-light.
-- **Code font.** Let the user pick the monospace font and its size for code,
-  the output panel and tables. Keep Cascadia Mono as the default and fall back
-  to Consolas when the chosen font is missing.
-- **Themes.** Add a few built-in presets (the default Windissect blue, a
-  high-contrast one, and one or two more) plus an accent colour.
-- **Background blur.** Add an optional Mica or Acrylic window backdrop on
-  Windows 11, with a solid fallback on Windows 10 or when transparency effects
-  are turned off. Text has to stay readable over any wallpaper.
-- **Persist settings.** Save them to `%APPDATA%\Windissect\settings.json` and
-  apply them before the first frame, so the window never flashes the wrong
-  theme.
-- **More docs.** The Docs sidebar shows only "Start here" until a module is
-  analysed. Add pages for the tabs, verify, the workspace, the CLI and
-  keyboard shortcuts.
+- **Settings tab.** Opened from the gear in the activity bar, sharing the
+  schema with `windissect settings` and the TUI's Settings workflow.
+- **Themes.** Five built-in palettes (`dark`, `light`, `midnight`,
+  `high-contrast`, `mono`) plus `system` (reads the OS appearance on startup and
+  on apply).
+- **Font and size picker.** Configurable monospace `font` (default `Cascadia Mono`)
+  and `font_size` (9–24 pt, default 13) scaling the window.
+- **Persisted settings.** Saved to `%APPDATA%\Windissect\settings.json`
+  (`$XDG_CONFIG_HOME/Windissect/settings.json` elsewhere) and applied before the
+  window opens.
+- **Bundled docs.** `README.md`, `docs/*.md`, and `gui/DISCORD.md` (as
+  `docs/discord.md`) ship beside the executable in both Windows and Linux
+  packages so the Docs sidebar works outside a checkout.
+
+Still open for post-1.5:
+
+- **Live OS theme listener.** `system` currently reads the OS appearance when
+  applied; watching for runtime OS theme switches is not yet wired up.
+- **Consolas fallback.** Explicitly fall back to `Consolas` when the chosen
+  font is missing.
+- **Custom accent colour.** Allow overriding the active palette's accent colour.
+- **Windows 11 Mica / Acrylic backdrop.** Optional translucent window backdrop
+  with solid fallback on Windows 10 or when transparency is disabled.
+- **Linux real-setup verification.** Verify edge dragging, Discord (native,
+  Flatpak, Snap) and NTFS mounts outside WSL/fakes.

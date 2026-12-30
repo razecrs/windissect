@@ -70,7 +70,7 @@ fi
 echo "==> staging $stage"
 case "$stage" in "$dist"/?*) ;; *) echo "refusing to stage outside $dist" >&2; exit 1 ;; esac
 rm -rf "$stage"
-mkdir -p "$stage"
+mkdir -p "$stage" "$stage/docs"
 install -m 755 "$cli" "$stage/windissect"
 install -m 755 "$fleet" "$stage/windissect-fleet"
 install -m 755 "$tui" "$stage/windissect-tui"
@@ -80,6 +80,9 @@ install -m 755 packaging/linux/install.sh "$stage/install.sh"
 install -m 644 packaging/linux/windissect.desktop "$stage/windissect.desktop"
 install -m 644 gui/assets/brand/windissect-256.png "$stage/windissect.png"
 install -m 644 packaging/linux/README.txt "$stage/README.txt"
+install -m 644 README.md "$stage/README.md"
+install -m 644 docs/*.md "$stage/docs/"
+install -m 644 gui/DISCORD.md "$stage/docs/discord.md"
 install -m 644 LICENSE "$stage/LICENSE"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then

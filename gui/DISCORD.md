@@ -42,7 +42,7 @@ Developers testing another Discord application can override the built-in ID:
   {
     "discord_client_id": "<id>",
     "discord_presence": true,
-    "discord_show_names": true
+    "discord_show_names": false
   }
   ```
 
@@ -54,7 +54,7 @@ bot token or OAuth client secret in Windissect settings.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `discord_presence` | `true` | Show the card at all (Tools → Discord presence). |
-| `discord_show_names` | `true` | Show module, class and doc names. Off shows only the section and counts, for when what you are reversing is private (Tools → Show module names). |
+| `discord_show_names` | `false` | Show module, class and doc names. Off shows only the section and counts, for when what you are reversing is private (Tools → Show module names). |
 
 Both toggles in the Tools sidebar save to `settings.json`.
 

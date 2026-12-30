@@ -60,4 +60,4 @@ Windows only:
 Source and license
 ------------------
 
-AGPL-3.0-only, see LICENSE. Source: https://github.com/razecrs/windissect
+MIT, see LICENSE. Source: https://github.com/razecrs/windissect
